@@ -1,36 +1,37 @@
 # WhatsApp Bulk Sender
 
-A small desktop GUI that sends **individual (non-forwarded) messages** through WhatsApp Web using Python, Tkinter, and Playwright.
+A local browser control panel for sending individual, non-forwarded messages through WhatsApp Web using Python, FastAPI, and Playwright.
 
 > [!WARNING]
-> This is an unofficial browser-automation tool. WhatsApp may restrict or ban accounts that use automation. Use it only with recipients who have explicitly opted in, keep sending volumes low, and comply with WhatsApp's Terms and applicable anti-spam/privacy laws. For production messaging, use the official WhatsApp Business Platform.
+> This is unofficial browser automation. WhatsApp may restrict or ban accounts that use it. Only contact recipients who explicitly opted in, keep volume low, and follow WhatsApp's Terms plus applicable privacy and anti-spam laws. Use the official WhatsApp Business Platform for production messaging.
+
+## How it works
+
+- The control panel runs locally at `http://127.0.0.1:8765`.
+- FastAPI receives commands and tracks one active job at a time.
+- Playwright opens a separate, visible Chromium window for WhatsApp Web login and sending.
+- The frontend never sends messages itself.
 
 ## Features
 
-- Starts with empty recipient/message fields to prevent accidental sends
-- Normalizes international numbers to digits only, validates them, and removes duplicates
-- Paste phone numbers directly or import a text file
-- **Dry-run mode is enabled by default**: opens each chat without sending
-- Live sending requires an explicit consent confirmation
-- Configurable delay between messages
-- Pause, resume, and stop controls
-- Complete Playwright session state is saved locally for reuse
-- Multiple WhatsApp Web selector fallbacks plus screenshots on failure
-- CSV report containing phone, status, reason, and timestamp
+- Paste numbers or import a `.txt` recipient list
+- Normalize international numbers to digits only
+- Validate and deduplicate contacts; display ignored values
+- Delay bounded to 5-120 seconds
+- Dry-run mode enabled by default
+- Explicit recipient-consent confirmation before live sending
+- Start, pause, resume, and stop controls
+- Live progress and logs via local status polling
+- CSV report download after each run
+- Complete Playwright storage state saved privately in `whatsapp_session.json`
+- Failure screenshots and reports saved under `artifacts/`
+- Light and dark appearance based on the operating-system preference
 
 ## Requirements
 
 - Python 3.10+
-- Tkinter
-- A graphical desktop environment
-- Chromium (installed by Playwright)
-
-On Ubuntu/Debian, install Tkinter if needed:
-
-```bash
-sudo apt update
-sudo apt install python3-tk
-```
+- A graphical desktop session
+- Chromium installed by Playwright
 
 ## Installation
 
@@ -43,56 +44,89 @@ python -m pip install -r requirements.txt
 python -m playwright install chromium
 ```
 
-If Playwright reports missing Linux libraries:
+On Windows PowerShell, activate with:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
+
+If Playwright reports missing Linux system libraries:
 
 ```bash
 sudo .venv/bin/playwright install-deps chromium
 ```
 
-### macOS Tk note
-
-macOS may print this warning when using the system Python/Tk:
-
-```text
-DEPRECATION WARNING: The system version of Tk is deprecated...
-```
-
-The app suppresses that warning and forces a light Tk theme so the GUI remains visible on older macOS Tk builds. For the best long-term setup, use Python 3.10+ from python.org, Homebrew, pyenv, or conda instead of `/usr/bin/python3`.
-
-## Usage
+## Run the browser UI
 
 ```bash
 source .venv/bin/activate
-python whatsapp_bulk_sender.py
+python whatsapp_bulk_sender_web.py
 ```
 
-1. Enter one international phone number per line, including country code (for example, `+852 9123 4567`). Numbers are normalized to digits only and duplicates/invalid entries are filtered.
-2. Enter the message (not required for a dry run).
-3. Keep **試運行** checked for the first test. This opens each valid chat but does not type or send the message.
-4. Click **開始發送** (Start). Scan the WhatsApp Web QR code if prompted.
-5. For a live send, uncheck **試運行**. The app asks you to confirm that all recipients consented before proceeding.
-6. Review the CSV report in `artifacts/`. Browser-error screenshots are saved there too.
-
-The local login state is stored in `whatsapp_session.json`. It includes cookies and origin/localStorage data, is excluded from Git, and must never be shared or committed. Runtime reports and screenshots under `artifacts/` are also excluded.
-
-## Recipient file format
-
-See `recipients.example.txt`:
+The default browser opens automatically at:
 
 ```text
-+85291234567
-+85298765432
+http://127.0.0.1:8765
 ```
 
-Only message people who have consented. Remove the example numbers before sending; they are placeholders.
+If it does not open, visit that address manually. Keep the terminal window running while using the app. Press `Ctrl+C` to stop the local server.
+
+## Safe first test
+
+1. Paste only your own WhatsApp number, including country code.
+2. Leave **Dry run** enabled.
+3. Click **Validate**, then **Start dry run**.
+4. Scan the QR code in the separate Chromium window if requested.
+5. Confirm the chat opens but no message is typed or sent.
+6. Download the CSV report from the activity panel.
+
+For a live test, enter a message, disable Dry run, tick the consent confirmation, and send only to your own number first.
+
+## Recipient format
+
+One contact per line is recommended:
+
+```text
++852 9123 4567
++44 7700 900123
+```
+
+The backend converts accepted contacts to digits only, removes duplicates, and rejects malformed values. `recipients.example.txt` contains placeholders only.
+
+## API
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/` | Browser UI |
+| `POST` | `/api/parse-contacts` | Validate and normalize contacts |
+| `POST` | `/api/start` | Start one job |
+| `POST` | `/api/pause` | Pause between operations |
+| `POST` | `/api/resume` | Resume a paused job |
+| `POST` | `/api/stop` | Request a stop |
+| `GET` | `/api/status` | Progress, logs, errors, report state |
+| `GET` | `/api/report` | Download the latest CSV report |
+
+The server binds to `127.0.0.1` only. It is not intended to be exposed to a network.
+
+## Sensitive files
+
+`whatsapp_session.json` contains reusable login state including cookies and local storage. On POSIX systems the app restricts it to owner-only permissions (`0600`). It and `artifacts/` are excluded from Git. Never share either location without reviewing its contents.
+
+## Tests
+
+```bash
+python3 -m py_compile whatsapp_bulk_sender.py whatsapp_bulk_sender_web.py test_whatsapp_bulk_sender.py test_whatsapp_bulk_sender_web.py
+python3 -m unittest -v
+```
 
 ## Limitations
 
-- WhatsApp Web selectors can change and break automation.
-- Delivery is not guaranteed, and this tool does not provide official API delivery receipts.
-- The program requires a visible browser and desktop session.
-- It is not intended for unsolicited marketing or high-volume campaigns.
+- WhatsApp Web selectors may change and require updates.
+- Delivery is not guaranteed and this is not an official delivery-receipt API.
+- A visible browser and graphical desktop session are required.
+- Pause takes effect between browser operations; it cannot interrupt an in-progress page navigation.
+- High-volume or unsolicited messaging is not supported.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
