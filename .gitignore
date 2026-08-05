@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# WhatsApp login/session data (sensitive)
+whatsapp_session.json
+*.session.json
+
+# Recipient lists and local exports
+recipients*.txt
+!recipients.example.txt
+contacts*.txt
+*.csv
+
+# OS/editor
+.DS_Store
+._*
+.vscode/
+.idea/
