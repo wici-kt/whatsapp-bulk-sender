@@ -9,15 +9,14 @@ Sends individual messages via WhatsApp Web using Playwright + tkinter GUI.
 """
 
 import asyncio
-import json
+import csv
 import os
 import random
 import re
-import subprocess
-import sys
 import threading
-import time
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlencode
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -33,6 +32,50 @@ else:
 
 WHATSAPP_URL = "https://web.whatsapp.com"
 SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "whatsapp_session.json")
+ARTIFACTS_DIR = Path(os.path.dirname(os.path.abspath(__file__))) / "artifacts"
+REPORT_FIELDS = ["phone", "status", "reason", "timestamp"]
+
+
+def normalize_phone(value: str):
+    """Return an international phone number as digits only, or None if invalid."""
+    candidate = value.strip().strip('"\'')
+    if not candidate or re.search(r"[^\d+\s().-]", candidate):
+        return None
+    if "+" in candidate and not candidate.startswith("+"):
+        return None
+    digits = re.sub(r"\D", "", candidate)
+    if not 7 <= len(digits) <= 15 or digits.startswith("0"):
+        return None
+    return digits
+
+
+def parse_contacts(raw: str):
+    """Normalize and deduplicate one phone per line (comma/semicolon also accepted)."""
+    valid, invalid, seen = [], [], set()
+    for item in re.split(r"[\n,;]+", raw):
+        item = item.strip()
+        if not item:
+            continue
+        phone = normalize_phone(item)
+        if phone is None:
+            invalid.append(item)
+        elif phone not in seen:
+            seen.add(phone)
+            valid.append(phone)
+    return valid, invalid
+
+
+def write_csv_report(rows, directory=None):
+    """Write a UTF-8 CSV delivery report and return its path."""
+    report_dir = Path(directory) if directory else ARTIFACTS_DIR
+    report_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = report_dir / f"send-report-{stamp}.csv"
+    with path.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=REPORT_FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    return str(path)
 
 
 class WhatsAppBulkSender:
@@ -43,44 +86,82 @@ class WhatsAppBulkSender:
         self.context = None
         self.page = None
         self.playwright = None
+        self.last_error = ""
 
-    async def send_message(self, phone: str, message: str) -> bool:
-        """Open individual chat and send one message."""
+    async def _first_visible(self, selectors, timeout=30000):
+        """Return the first visible locator from a list of selector fallbacks."""
+        deadline = asyncio.get_running_loop().time() + timeout / 1000
+        while asyncio.get_running_loop().time() < deadline:
+            for selector in selectors:
+                locator = self.page.locator(selector).last
+                try:
+                    if await locator.is_visible():
+                        return locator
+                except Exception:
+                    pass
+            await asyncio.sleep(0.5)
+        return None
+
+    async def _save_failure_screenshot(self, phone: str):
+        ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = ARTIFACTS_DIR / f"error-{phone}-{stamp}.png"
         try:
-            chat_url = f"https://web.whatsapp.com/send?phone={phone}"
+            await self.page.screenshot(path=str(path), full_page=True)
+            self.log(f"   📸 錯誤截圖: {path}")
+        except Exception as exc:
+            self.log(f"   ⚠️ 無法儲存錯誤截圖: {exc}")
+
+    async def send_message(self, phone: str, message: str, dry_run=False):
+        """Open a chat and optionally send one message. Returns (success, reason)."""
+        normalized_phone = normalize_phone(phone)
+        if normalized_phone is None:
+            return False, "invalid phone number"
+        phone = normalized_phone
+        try:
+            chat_url = f"https://web.whatsapp.com/send?{urlencode({'phone': phone})}"
             await self.page.goto(chat_url)
             self.log(f"   開啟對話 {phone}...")
 
-            # Wait for message input box
-            try:
-                await self.page.wait_for_selector('div[contenteditable="true"][data-tab="10"]', timeout=30000)
-            except Exception:
-                try:
-                    await self.page.wait_for_selector('div[contenteditable="true"]', timeout=10000)
-                except Exception:
-                    self.log(f"   ❌ 對話框載入失敗 — 跳過 {phone}")
-                    return False
+            msg_box = await self._first_visible([
+                'footer div[contenteditable="true"][role="textbox"]',
+                'div[contenteditable="true"][data-tab="10"]',
+                'div[contenteditable="true"][aria-placeholder]',
+                'footer div[contenteditable="true"]',
+            ])
+            if msg_box is None:
+                self.log(f"   ❌ 對話框載入失敗 — 跳過 {phone}")
+                await self._save_failure_screenshot(phone)
+                return False, "message box not found"
+
+            if dry_run:
+                self.log(f"   🧪 試運行成功：已開啟 {phone}，沒有發送")
+                return True, "dry run - not sent"
 
             await asyncio.sleep(random.uniform(0.5, 1.5))
-
-            msg_box = self.page.locator('div[contenteditable="true"][data-tab="10"]')
             await msg_box.fill(message)
-
             await asyncio.sleep(random.uniform(0.5, 1.0))
 
-            send_button = self.page.locator('button[data-tab="11"]')
-            if await send_button.is_visible():
-                await send_button.click()
-            else:
-                await self.page.keyboard.press("Enter")
+            send_button = await self._first_visible([
+                'button[aria-label="Send"]',
+                'button[aria-label="傳送"]',
+                'button[data-tab="11"]',
+                'span[data-icon="send"]',
+            ], timeout=5000)
+            if send_button is None:
+                self.log(f"   ❌ 找不到發送按鈕 — 未發送至 {phone}")
+                await self._save_failure_screenshot(phone)
+                return False, "send button not found"
+            await send_button.click()
 
             await asyncio.sleep(2.0)
             self.log(f"   ✅ 已發送至 {phone}")
-            return True
+            return True, ""
 
         except Exception as e:
             self.log(f"   ❌ 發送失敗 {phone}: {e}")
-            return False
+            await self._save_failure_screenshot(phone)
+            return False, str(e)
 
     def log(self, msg: str):
         """Thread-safe log to GUI."""
@@ -92,13 +173,14 @@ class WhatsAppBulkSender:
         contacts = gui.get_contacts()
         message = gui.get_message()
         delay_sec = gui.get_delay()
+        dry_run = gui.get_dry_run()
 
         if not contacts:
             gui.after(0, gui.append_log, "❌ 沒有收件人，請先載入名單")
             gui.after(0, gui.set_stop)
             return
 
-        if not message.strip():
+        if not dry_run and not message.strip():
             gui.after(0, gui.append_log, "❌ 訊息內容為空")
             gui.after(0, gui.set_stop)
             return
@@ -106,9 +188,11 @@ class WhatsAppBulkSender:
         total = len(contacts)
         success_count = 0
         fail_count = 0
+        report_rows = []
 
         gui.after(0, gui.append_log, f"\n{'='*50}")
-        gui.after(0, gui.append_log, f"  開始發送 {total} 則訊息...")
+        mode_text = "試運行（不會發送）" if dry_run else "正式發送"
+        gui.after(0, gui.append_log, f"  {mode_text}: {total} 個收件人...")
         gui.after(0, gui.append_log, f"  每則間隔: {delay_sec}秒")
         gui.after(0, gui.append_log, f"{'='*50}\n")
 
@@ -119,7 +203,7 @@ class WhatsAppBulkSender:
                 args=["--disable-blink-features=AutomationControlled"],
             )
 
-            self.context = await self.browser.new_context(
+            context_options = dict(
                 user_agent=(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -128,15 +212,19 @@ class WhatsAppBulkSender:
                 viewport={"width": 1280, "height": 720},
                 locale="zh-HK",
             )
+            if os.path.exists(SESSION_FILE):
+                context_options["storage_state"] = SESSION_FILE
+
+            try:
+                self.context = await self.browser.new_context(**context_options)
+                if "storage_state" in context_options:
+                    gui.after(0, gui.append_log, "📂 已還原完整 Session")
+            except Exception as exc:
+                gui.after(0, gui.append_log, f"⚠️ Session 無效，重新登入: {exc}")
+                context_options.pop("storage_state", None)
+                self.context = await self.browser.new_context(**context_options)
 
             self.page = await self.context.new_page()
-
-            # Restore session
-            if os.path.exists(SESSION_FILE):
-                with open(SESSION_FILE, "r") as f:
-                    storage_state = json.load(f)
-                await self.context.add_cookies(storage_state.get("cookies", []))
-                gui.after(0, gui.append_log, "📂 已還原已儲存 Session")
 
             gui.after(0, gui.append_log, "🌐 開啟 WhatsApp Web...")
             await self.page.goto(WHATSAPP_URL)
@@ -160,11 +248,9 @@ class WhatsAppBulkSender:
             else:
                 gui.after(0, gui.append_log, "   ✅ 已登入（Session 有效）")
 
-            # Save session
-            storage = await self.context.storage_state()
-            with open(SESSION_FILE, "w") as f:
-                json.dump({"cookies": storage.get("cookies", [])}, f, indent=2)
-            gui.after(0, gui.append_log, f"   💾 Session 已儲存")
+            # Save complete storage state (cookies plus origins/localStorage)
+            await self.context.storage_state(path=SESSION_FILE)
+            gui.after(0, gui.append_log, "   💾 完整 Session 已儲存")
 
             # Send loop
             for i, phone in enumerate(contacts, 1):
@@ -182,7 +268,13 @@ class WhatsAppBulkSender:
                 gui.after(0, gui.append_log, f"[{i}/{total}] 📱 {phone}")
                 gui.after(0, gui.update_progress, i, total)
 
-                ok = await self.send_message(phone, message)
+                ok, reason = await self.send_message(phone, message, dry_run=dry_run)
+                report_rows.append({
+                    "phone": phone,
+                    "status": "dry-run" if ok and dry_run else ("success" if ok else "failed"),
+                    "reason": reason,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
                 if ok:
                     success_count += 1
                 else:
@@ -204,6 +296,8 @@ class WhatsAppBulkSender:
             gui.after(0, gui.append_log, f"\n{'='*50}")
             gui.after(0, gui.append_log, f"  ✅ 完成！成功: {success_count}  失敗: {fail_count}  總計: {total}")
             gui.after(0, gui.append_log, f"{'='*50}")
+            report_path = write_csv_report(report_rows)
+            gui.after(0, gui.append_log, f"📊 CSV 報告: {report_path}")
 
             await asyncio.sleep(3)
             await self.browser.close()
@@ -226,7 +320,7 @@ class App(tk.Tk):
 
         self.sender = WhatsAppBulkSender()
         self.contacts = []
-        self._applied = False
+        self.invalid_contacts = []
         self.send_thread = None
 
         self._build_ui()
@@ -262,7 +356,6 @@ class App(tk.Tk):
 
         # Manual phone number entry (multi-line text box)
         self.contacts_text = tk.Text(top_frame, height=4, wrap=tk.WORD, font=("Consolas", 10), fg="#333")
-        self.contacts_text.insert("1.0", "+85291234567\n+85298765432")
         contacts_scroll = ttk.Scrollbar(top_frame, orient=tk.VERTICAL, command=self.contacts_text.yview)
         self.contacts_text.configure(yscrollcommand=contacts_scroll.set)
         self.contacts_text.pack(fill=tk.X, pady=3)
@@ -281,13 +374,18 @@ class App(tk.Tk):
         self.delay_var = tk.IntVar(value=20)
         delay_spin = ttk.Spinbox(delay_row, from_=5, to=120, textvariable=self.delay_var, width=5)
         delay_spin.pack(side=tk.LEFT, padx=5)
+        self.dry_run_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            delay_row,
+            text="🧪 試運行（只開啟聊天，不發送）",
+            variable=self.dry_run_var,
+        ).pack(side=tk.LEFT, padx=15)
 
         # ── Message input ──
         msg_frame = ttk.LabelFrame(self, text="📝 訊息內容", padding=5)
         msg_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
 
         self.message_text = tk.Text(msg_frame, height=6, wrap=tk.WORD, font=("Arial", 10))
-        self.message_text.insert("1.0", "Hello, this is a test message sent via WhatsApp bulk sender.")
         msg_scroll = ttk.Scrollbar(msg_frame, orient=tk.VERTICAL, command=self.message_text.yview)
         self.message_text.configure(yscrollcommand=msg_scroll.set)
         self.message_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -386,21 +484,14 @@ class App(tk.Tk):
         raw = self.contacts_text.get("1.0", tk.END).strip()
         if not raw:
             self.contacts = []
+            self.invalid_contacts = []
             self.recipients_count.configure(text="0 人", foreground="gray")
             self.recipients_preview.configure(text="")
             self.append_log("⚠️ 收件人為空")
             return
 
-        # Parse: split by newline/comma/semicolon, strip whitespace
-        valid = []
-        for line in raw.split("\n"):
-            nums = re.split(r'[,\s;]+', line.strip())
-            for n in nums:
-                n = n.strip().strip('"\'')
-                if n:
-                    valid.append(n)
-
-        self.contacts = valid
+        self.contacts, self.invalid_contacts = parse_contacts(raw)
+        valid = self.contacts
         count = len(valid)
         self.recipients_count.configure(text=f"{count} 人", foreground="#25D366")
 
@@ -412,13 +503,12 @@ class App(tk.Tk):
         self.recipients_preview.configure(text=preview, foreground="gray")
 
         self.append_log(f"📋 已套用 {count} 個收件人")
+        if self.invalid_contacts:
+            invalid_preview = ", ".join(self.invalid_contacts[:5])
+            self.append_log(f"⚠️ 已忽略 {len(self.invalid_contacts)} 個無效號碼: {invalid_preview}")
         self.status_var.set(f"已準備：{count} 個收件人")
 
     def get_contacts(self) -> list:
-        # Auto-apply if never applied
-        if not hasattr(self, '_applied') or not self._applied:
-            self.apply_contacts()
-            self._applied = True
         return self.contacts
 
     def get_message(self) -> str:
@@ -426,6 +516,9 @@ class App(tk.Tk):
 
     def get_delay(self) -> int:
         return self.delay_var.get()
+
+    def get_dry_run(self) -> bool:
+        return self.dry_run_var.get()
 
     def set_stop(self):
         self.start_btn.configure(state=tk.NORMAL, text="▶ 開始發送")
@@ -436,13 +529,25 @@ class App(tk.Tk):
         self.progress_label.configure(text="0/0")
 
     def start_send(self):
+        self.apply_contacts()
         if not self.contacts:
-            messagebox.showwarning("沒有收件人", "請先載入收件人名單")
+            messagebox.showwarning("沒有有效收件人", "請輸入至少一個有效的國際電話號碼")
             return
 
-        if not self.get_message().strip():
+        if not self.get_dry_run() and not self.get_message().strip():
             messagebox.showwarning("訊息為空", "請輸入要發送的訊息內容")
             return
+
+        if not self.get_dry_run():
+            confirmed = messagebox.askyesno(
+                "確認真實收件人",
+                f"即將向 {len(self.contacts)} 個真實收件人發送訊息。\n\n"
+                "你是否確認所有收件人均已同意接收此訊息？",
+                icon="warning",
+            )
+            if not confirmed:
+                self.append_log("⚠️ 使用者取消正式發送")
+                return
 
         self.sender.running = True
         self.sender.paused = False

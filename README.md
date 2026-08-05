@@ -7,12 +7,16 @@ A small desktop GUI that sends **individual (non-forwarded) messages** through W
 
 ## Features
 
+- Starts with empty recipient/message fields to prevent accidental sends
+- Normalizes international numbers to digits only, validates them, and removes duplicates
 - Paste phone numbers directly or import a text file
-- Sends a separate message to each recipient
+- **Dry-run mode is enabled by default**: opens each chat without sending
+- Live sending requires an explicit consent confirmation
 - Configurable delay between messages
 - Pause, resume, and stop controls
-- Progress and activity log
-- Saves WhatsApp Web login cookies locally for reuse
+- Complete Playwright session state is saved locally for reuse
+- Multiple WhatsApp Web selector fallbacks plus screenshots on failure
+- CSV report containing phone, status, reason, and timestamp
 
 ## Requirements
 
@@ -52,13 +56,14 @@ source .venv/bin/activate
 python whatsapp_bulk_sender.py
 ```
 
-1. Enter one international phone number per line, including country code (for example, `+85291234567`).
-2. Click **套用** (Apply), or load a `.txt` list.
-3. Enter the message and choose a delay.
-4. Click **開始發送** (Start sending).
-5. Scan the WhatsApp Web QR code if prompted.
+1. Enter one international phone number per line, including country code (for example, `+852 9123 4567`). Numbers are normalized to digits only and duplicates/invalid entries are filtered.
+2. Enter the message (not required for a dry run).
+3. Keep **試運行** checked for the first test. This opens each valid chat but does not type or send the message.
+4. Click **開始發送** (Start). Scan the WhatsApp Web QR code if prompted.
+5. For a live send, uncheck **試運行**. The app asks you to confirm that all recipients consented before proceeding.
+6. Review the CSV report in `artifacts/`. Browser-error screenshots are saved there too.
 
-The local login state is stored in `whatsapp_session.json`. It contains sensitive authentication data and is excluded from Git—never share or commit it.
+The local login state is stored in `whatsapp_session.json`. It includes cookies and origin/localStorage data, is excluded from Git, and must never be shared or committed. Runtime reports and screenshots under `artifacts/` are also excluded.
 
 ## Recipient file format
 

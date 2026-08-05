@@ -13,6 +13,7 @@ recipients*.txt
 !recipients.example.txt
 contacts*.txt
 *.csv
+artifacts/
 
 # OS/editor
 .DS_Store
