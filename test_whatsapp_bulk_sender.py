@@ -1,9 +1,16 @@
 import csv
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
-from whatsapp_bulk_sender import normalize_phone, parse_contacts, write_csv_report
+from whatsapp_bulk_sender import (
+    SendJob,
+    ensure_private_file,
+    normalize_phone,
+    parse_contacts,
+    write_csv_report,
+)
 
 
 class ContactParsingTests(unittest.TestCase):
@@ -12,7 +19,10 @@ class ContactParsingTests(unittest.TestCase):
         self.assertEqual(normalize_phone("(44) 7700-900123"), "447700900123")
 
     def test_normalize_phone_rejects_invalid_values(self):
-        for value in ("", "abc", "+12", "852-hello-1234", "0000000"):
+        for value in (
+            "", "abc", "+12", "852-hello-1234", "0000000",
+            "++85291234567", "+852+91234567", "+(852))9123..4567",
+        ):
             with self.subTest(value=value):
                 self.assertIsNone(normalize_phone(value))
 
@@ -21,6 +31,23 @@ class ContactParsingTests(unittest.TestCase):
         valid, invalid = parse_contacts(raw)
         self.assertEqual(valid, ["85291234567", "447700900123"])
         self.assertEqual(invalid, ["invalid"])
+
+
+class JobAndSessionSafetyTests(unittest.TestCase):
+    def test_send_job_copies_mutable_contacts(self):
+        contacts = ["85291234567"]
+        job = SendJob.from_values(contacts, "hello", 20, True)
+        contacts.append("447700900123")
+        self.assertEqual(job.contacts, ("85291234567",))
+        self.assertTrue(job.dry_run)
+
+    def test_ensure_private_file_sets_owner_only_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "session.json"
+            path.write_text("{}", encoding="utf-8")
+            os.chmod(path, 0o644)
+            ensure_private_file(path)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
 
 class ReportTests(unittest.TestCase):

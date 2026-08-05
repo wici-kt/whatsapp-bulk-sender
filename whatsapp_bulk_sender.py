@@ -14,6 +14,7 @@ import os
 import random
 import re
 import threading
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
@@ -36,12 +37,33 @@ ARTIFACTS_DIR = Path(os.path.dirname(os.path.abspath(__file__))) / "artifacts"
 REPORT_FIELDS = ["phone", "status", "reason", "timestamp"]
 
 
+@dataclass(frozen=True)
+class SendJob:
+    contacts: tuple
+    message: str
+    delay_sec: int
+    dry_run: bool
+
+    @classmethod
+    def from_values(cls, contacts, message, delay_sec, dry_run):
+        return cls(tuple(contacts), str(message), int(delay_sec), bool(dry_run))
+
+
+def ensure_private_file(path):
+    """Restrict a sensitive file to its owner on POSIX systems."""
+    path = Path(path)
+    if os.name == "posix" and path.exists():
+        path.chmod(0o600)
+
+
 def normalize_phone(value: str):
     """Return an international phone number as digits only, or None if invalid."""
     candidate = value.strip().strip('"\'')
     if not candidate or re.search(r"[^\d+\s().-]", candidate):
         return None
-    if "+" in candidate and not candidate.startswith("+"):
+    if candidate.count("+") > 1 or ("+" in candidate and not candidate.startswith("+")):
+        return None
+    if not re.fullmatch(r"\+?\d+(?:[\s.-]?\d+)*|\(\d+\)(?:[\s.-]?\d+)+", candidate):
         return None
     digits = re.sub(r"\D", "", candidate)
     if not 7 <= len(digits) <= 15 or digits.startswith("0"):
@@ -168,12 +190,50 @@ class WhatsAppBulkSender:
         if hasattr(self, 'gui') and self.gui:
             self.gui.after(0, self.gui.append_log, msg)
 
-    async def run(self, gui):
+    async def _wait_for_login(self, gui):
+        """Wait for authenticated WhatsApp UI; never infer login from a missing QR."""
+        qr_selectors = [
+            'canvas[aria-label*="QR"]',
+            'canvas[aria-label*="二維碼"]',
+            'div[data-ref] canvas',
+        ]
+        authenticated_selectors = [
+            'div#pane-side',
+            '[data-testid="chat-list"]',
+            'header span[data-icon="menu"]',
+        ]
+        if await self._first_visible(authenticated_selectors, timeout=5000):
+            gui.after(0, gui.append_log, "   ✅ 已登入（Session 有效）")
+            return
+        if await self._first_visible(qr_selectors, timeout=5000):
+            gui.after(0, gui.append_log, "🔴 請用手機掃描 QR Code 登入...")
+        else:
+            gui.after(0, gui.append_log, "⏳ 正在確認 WhatsApp 登入狀態...")
+        if not await self._first_visible(authenticated_selectors, timeout=120000):
+            raise RuntimeError("無法確認 WhatsApp 登入狀態")
+        gui.after(0, gui.append_log, "   ✅ 已登入！")
+
+    async def run(self, gui, job):
+        """Run a snapshotted job and always export a report if setup fails."""
+        try:
+            await self._run_job(gui, job)
+        except Exception as exc:
+            rows = [{
+                "phone": phone,
+                "status": "failed",
+                "reason": f"run setup failed: {exc}",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            } for phone in job.contacts]
+            report_path = write_csv_report(rows)
+            gui.after(0, gui.append_log, f"📊 失敗報告: {report_path}")
+            raise
+
+    async def _run_job(self, gui, job):
         self.gui = gui
-        contacts = gui.get_contacts()
-        message = gui.get_message()
-        delay_sec = gui.get_delay()
-        dry_run = gui.get_dry_run()
+        contacts = job.contacts
+        message = job.message
+        delay_sec = job.delay_sec
+        dry_run = job.dry_run
 
         if not contacts:
             gui.after(0, gui.append_log, "❌ 沒有收件人，請先載入名單")
@@ -229,27 +289,11 @@ class WhatsAppBulkSender:
             gui.after(0, gui.append_log, "🌐 開啟 WhatsApp Web...")
             await self.page.goto(WHATSAPP_URL)
             await self.page.wait_for_timeout(5000)
+            await self._wait_for_login(gui)
 
-            # Check login
-            qr_selector = 'canvas[aria-label="Scan this QR code to link a device!"]'
-            try:
-                qr_visible = await self.page.locator(qr_selector).is_visible()
-            except Exception:
-                qr_visible = False
-
-            if qr_visible:
-                gui.after(0, gui.append_log, "🔴 請用手機掃描 QR Code 登入...")
-                try:
-                    await self.page.wait_for_url("**/send/**", timeout=120000)
-                    gui.after(0, gui.append_log, "   ✅ 已登入！")
-                except Exception:
-                    await self.page.wait_for_selector('div[contenteditable="true"]', timeout=120000)
-                    gui.after(0, gui.append_log, "   ✅ 已登入！")
-            else:
-                gui.after(0, gui.append_log, "   ✅ 已登入（Session 有效）")
-
-            # Save complete storage state (cookies plus origins/localStorage)
+            # Save complete state and enforce owner-only permissions on POSIX.
             await self.context.storage_state(path=SESSION_FILE)
+            ensure_private_file(SESSION_FILE)
             gui.after(0, gui.append_log, "   💾 完整 Session 已儲存")
 
             # Send loop
@@ -530,18 +574,24 @@ class App(tk.Tk):
 
     def start_send(self):
         self.apply_contacts()
-        if not self.contacts:
+        job = SendJob.from_values(
+            self.contacts,
+            self.get_message(),
+            self.get_delay(),
+            self.get_dry_run(),
+        )
+        if not job.contacts:
             messagebox.showwarning("沒有有效收件人", "請輸入至少一個有效的國際電話號碼")
             return
 
-        if not self.get_dry_run() and not self.get_message().strip():
+        if not job.dry_run and not job.message.strip():
             messagebox.showwarning("訊息為空", "請輸入要發送的訊息內容")
             return
 
-        if not self.get_dry_run():
+        if not job.dry_run:
             confirmed = messagebox.askyesno(
                 "確認真實收件人",
-                f"即將向 {len(self.contacts)} 個真實收件人發送訊息。\n\n"
+                f"即將向 {len(job.contacts)} 個真實收件人發送訊息。\n\n"
                 "你是否確認所有收件人均已同意接收此訊息？",
                 icon="warning",
             )
@@ -556,14 +606,14 @@ class App(tk.Tk):
         self.pause_btn.configure(state=tk.NORMAL, text="⏸ 暫停")
         self.stop_btn.configure(state=tk.NORMAL)
 
-        self.status_var.set(f"發送中... 共 {len(self.contacts)} 人")
+        self.status_var.set(f"發送中... 共 {len(job.contacts)} 人")
 
-        # Run in a separate thread with its own event loop
+        # Run the immutable job snapshot in a separate thread/event loop.
         def _run():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             try:
-                loop.run_until_complete(self.sender.run(self))
+                loop.run_until_complete(self.sender.run(self, job))
             except Exception as e:
                 self.after(0, self.append_log, f"❌ 發生錯誤: {e}")
                 self.after(0, self.set_stop)
