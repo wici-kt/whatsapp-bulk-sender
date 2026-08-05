@@ -19,8 +19,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
+os.environ.setdefault("TK_SILENCE_DEPRECATION", "1")
+
 import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, ttk
 
 # Try to import playwright — show error if missing
 try:
@@ -46,7 +48,16 @@ class SendJob:
 
     @classmethod
     def from_values(cls, contacts, message, delay_sec, dry_run):
-        return cls(tuple(contacts), str(message), int(delay_sec), bool(dry_run))
+        return cls(tuple(contacts), str(message), parse_delay(delay_sec), bool(dry_run))
+
+
+def parse_delay(value, minimum=5, maximum=120, default=20):
+    """Return a bounded per-recipient delay in seconds."""
+    try:
+        delay = int(value)
+    except (TypeError, ValueError, tk.TclError):
+        return default
+    return max(minimum, min(maximum, delay))
 
 
 def ensure_private_file(path):
@@ -161,14 +172,22 @@ class WhatsAppBulkSender:
                 return True, "dry run - not sent"
 
             await asyncio.sleep(random.uniform(0.5, 1.5))
-            await msg_box.fill(message)
+            await msg_box.click()
+            try:
+                await msg_box.fill(message)
+            except Exception:
+                await self.page.keyboard.insert_text(message)
             await asyncio.sleep(random.uniform(0.5, 1.0))
 
             send_button = await self._first_visible([
+                'button:has(span[data-icon="send"])',
                 'button[aria-label="Send"]',
+                'button[aria-label="Send message"]',
                 'button[aria-label="傳送"]',
+                'button[aria-label="發送"]',
                 'button[data-tab="11"]',
-                'span[data-icon="send"]',
+                'div[role="button"]:has(span[data-icon="send"])',
+                'div[role="button"][aria-label="Send"]',
             ], timeout=5000)
             if send_button is None:
                 self.log(f"   ❌ 找不到發送按鈕 — 未發送至 {phone}")
@@ -262,91 +281,93 @@ class WhatsAppBulkSender:
                 headless=False,
                 args=["--disable-blink-features=AutomationControlled"],
             )
-
-            context_options = dict(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/125.0.0.0 Safari/537.36"
-                ),
-                viewport={"width": 1280, "height": 720},
-                locale="zh-HK",
-            )
-            if os.path.exists(SESSION_FILE):
-                context_options["storage_state"] = SESSION_FILE
-
             try:
-                self.context = await self.browser.new_context(**context_options)
-                if "storage_state" in context_options:
-                    gui.after(0, gui.append_log, "📂 已還原完整 Session")
-            except Exception as exc:
-                gui.after(0, gui.append_log, f"⚠️ Session 無效，重新登入: {exc}")
-                context_options.pop("storage_state", None)
-                self.context = await self.browser.new_context(**context_options)
+                context_options = dict(
+                    viewport={"width": 1280, "height": 720},
+                    locale="zh-HK",
+                )
+                if os.path.exists(SESSION_FILE):
+                    context_options["storage_state"] = SESSION_FILE
 
-            self.page = await self.context.new_page()
+                try:
+                    self.context = await self.browser.new_context(**context_options)
+                    if "storage_state" in context_options:
+                        gui.after(0, gui.append_log, "📂 已還原完整 Session")
+                except Exception as exc:
+                    gui.after(0, gui.append_log, f"⚠️ Session 無效，重新登入: {exc}")
+                    context_options.pop("storage_state", None)
+                    self.context = await self.browser.new_context(**context_options)
 
-            gui.after(0, gui.append_log, "🌐 開啟 WhatsApp Web...")
-            await self.page.goto(WHATSAPP_URL)
-            await self.page.wait_for_timeout(5000)
-            await self._wait_for_login(gui)
+                self.page = await self.context.new_page()
 
-            # Save complete state and enforce owner-only permissions on POSIX.
-            await self.context.storage_state(path=SESSION_FILE)
-            ensure_private_file(SESSION_FILE)
-            gui.after(0, gui.append_log, "   💾 完整 Session 已儲存")
+                gui.after(0, gui.append_log, "🌐 開啟 WhatsApp Web...")
+                await self.page.goto(WHATSAPP_URL)
+                await self.page.wait_for_timeout(5000)
+                await self._wait_for_login(gui)
 
-            # Send loop
-            for i, phone in enumerate(contacts, 1):
-                if not self.running:
-                    gui.after(0, gui.append_log, "\n⚠️  已中斷發送")
-                    break
+                # Save complete state and enforce owner-only permissions on POSIX.
+                await self.context.storage_state(path=SESSION_FILE)
+                ensure_private_file(SESSION_FILE)
+                gui.after(0, gui.append_log, "   💾 完整 Session 已儲存")
 
-                # Pause check
-                while self.paused and self.running:
-                    await asyncio.sleep(0.5)
+                # Send loop
+                for i, phone in enumerate(contacts, 1):
+                    if not self.running:
+                        gui.after(0, gui.append_log, "\n⚠️  已中斷發送")
+                        break
 
-                if not self.running:
-                    break
-
-                gui.after(0, gui.append_log, f"[{i}/{total}] 📱 {phone}")
-                gui.after(0, gui.update_progress, i, total)
-
-                ok, reason = await self.send_message(phone, message, dry_run=dry_run)
-                report_rows.append({
-                    "phone": phone,
-                    "status": "dry-run" if ok and dry_run else ("success" if ok else "failed"),
-                    "reason": reason,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                })
-                if ok:
-                    success_count += 1
-                else:
-                    fail_count += 1
-
-                # Delay (except last)
-                if i < total and self.running:
-                    gui.after(0, gui.append_log, f"⏳ 等待 {delay_sec} 秒...")
-                    for _ in range(delay_sec):
-                        await asyncio.sleep(1)
-                        if not self.running or self.paused:
-                            break
-                    # Consume remaining pause after resume
-                    if self.paused and self.running:
-                        gui.after(0, gui.append_log, "⏸️ 已暫停")
+                    # Pause check
                     while self.paused and self.running:
                         await asyncio.sleep(0.5)
 
-            gui.after(0, gui.append_log, f"\n{'='*50}")
-            gui.after(0, gui.append_log, f"  ✅ 完成！成功: {success_count}  失敗: {fail_count}  總計: {total}")
-            gui.after(0, gui.append_log, f"{'='*50}")
-            report_path = write_csv_report(report_rows)
-            gui.after(0, gui.append_log, f"📊 CSV 報告: {report_path}")
+                    if not self.running:
+                        break
 
-            await asyncio.sleep(3)
-            await self.browser.close()
-            self.running = False
-            gui.after(0, gui.set_stop)
+                    gui.after(0, gui.append_log, f"[{i}/{total}] 📱 {phone}")
+                    gui.after(0, gui.update_progress, i, total)
+
+                    ok, reason = await self.send_message(phone, message, dry_run=dry_run)
+                    report_rows.append({
+                        "phone": phone,
+                        "status": "dry-run" if ok and dry_run else ("success" if ok else "failed"),
+                        "reason": reason,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    })
+                    if ok:
+                        success_count += 1
+                    else:
+                        fail_count += 1
+
+                    # Delay (except last)
+                    if i < total and self.running:
+                        gui.after(0, gui.append_log, f"⏳ 等待 {delay_sec} 秒...")
+                        for _ in range(delay_sec):
+                            await asyncio.sleep(1)
+                            if not self.running or self.paused:
+                                break
+                        # Consume remaining pause after resume
+                        if self.paused and self.running:
+                            gui.after(0, gui.append_log, "⏸️ 已暫停")
+                        while self.paused and self.running:
+                            await asyncio.sleep(0.5)
+
+                gui.after(0, gui.append_log, f"\n{'='*50}")
+                gui.after(0, gui.append_log, f"  ✅ 完成！成功: {success_count}  失敗: {fail_count}  總計: {total}")
+                gui.after(0, gui.append_log, f"{'='*50}")
+                report_path = write_csv_report(report_rows)
+                gui.after(0, gui.append_log, f"📊 CSV 報告: {report_path}")
+                await asyncio.sleep(3)
+            finally:
+                if self.browser:
+                    try:
+                        await self.browser.close()
+                    except Exception as exc:
+                        gui.after(0, gui.append_log, f"⚠️ 關閉瀏覽器失敗: {exc}")
+                self.browser = None
+                self.context = None
+                self.page = None
+                self.running = False
+                gui.after(0, gui.set_stop)
 
     def stop(self):
         self.running = False
@@ -381,9 +402,32 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def _build_ui(self):
-        # Style
-        style = ttk.Style()
-        style.configure("Green.TButton", foreground="white", background="#25D366")
+        bg = "#f4f6f8"
+        panel_bg = "#ffffff"
+        text_fg = "#17212b"
+        muted_fg = "#5f6b76"
+        border = "#c8d0d8"
+        self.configure(bg=bg)
+
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(".", background=bg, foreground=text_fg, fieldbackground=panel_bg)
+        style.configure("TFrame", background=bg)
+        style.configure("TLabel", background=bg, foreground=text_fg)
+        style.configure("Muted.TLabel", background=bg, foreground=muted_fg)
+        style.configure("Count.TLabel", background=bg, foreground=muted_fg)
+        style.configure("TButton", padding=(10, 4), background="#edf2f7", foreground=text_fg)
+        style.map("TButton", background=[("active", "#e2e8f0"), ("disabled", "#edf2f7")])
+        style.configure("Green.TButton", foreground="white", background="#128c7e")
+        style.map("Green.TButton", background=[("active", "#0f766d"), ("disabled", "#94a3b8")])
+        style.configure("TCheckbutton", background=bg, foreground=text_fg)
+        style.configure("TSpinbox", fieldbackground=panel_bg, foreground=text_fg)
+        style.configure("Horizontal.TProgressbar", troughcolor="#dbe3ea", background="#128c7e")
+        style.configure("TLabelframe", background=bg, foreground=text_fg)
+        style.configure("TLabelframe.Label", background=bg, foreground=text_fg)
 
         # ── Top frame: controls ──
         top_frame = ttk.Frame(self, padding=10)
@@ -393,22 +437,28 @@ class App(tk.Tk):
         header_row = ttk.Frame(top_frame)
         header_row.pack(fill=tk.X)
         ttk.Label(header_row, text="📋 收件人:", font=("Arial", 10, "bold")).pack(side=tk.LEFT)
-        self.recipients_count = ttk.Label(header_row, text="0 人", foreground="gray", font=("Arial", 9))
+        self.recipients_count = ttk.Label(header_row, text="0 人", style="Count.TLabel", font=("Arial", 9))
         self.recipients_count.pack(side=tk.LEFT, padx=10)
         ttk.Button(header_row, text="📂 載入名單...", command=self.load_contacts).pack(side=tk.RIGHT, padx=2)
         ttk.Button(header_row, text="✅ 套用", command=self.apply_contacts).pack(side=tk.RIGHT, padx=2)
 
         # Manual phone number entry (multi-line text box)
-        self.contacts_text = tk.Text(top_frame, height=4, wrap=tk.WORD, font=("Consolas", 10), fg="#333")
-        contacts_scroll = ttk.Scrollbar(top_frame, orient=tk.VERTICAL, command=self.contacts_text.yview)
+        contacts_box = tk.Frame(top_frame, bg=panel_bg, highlightbackground=border, highlightthickness=1, bd=0)
+        contacts_box.pack(fill=tk.X, pady=3)
+        self.contacts_text = tk.Text(
+            contacts_box, height=4, wrap=tk.WORD, font=("Menlo", 11),
+            bg=panel_bg, fg=text_fg, insertbackground=text_fg,
+            relief=tk.FLAT, bd=6, highlightthickness=0,
+        )
+        contacts_scroll = tk.Scrollbar(contacts_box, orient=tk.VERTICAL, command=self.contacts_text.yview)
         self.contacts_text.configure(yscrollcommand=contacts_scroll.set)
-        self.contacts_text.pack(fill=tk.X, pady=3)
-        contacts_scroll.pack(side=tk.RIGHT, fill=tk.Y, before=self.contacts_text)
+        self.contacts_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        contacts_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         ttk.Label(top_frame, text="每行一個號碼（含區號 +852...），或按「載入名單」從檔案匯入",
-                  foreground="gray", font=("Arial", 8)).pack(anchor=tk.W)
+                  style="Muted.TLabel", font=("Arial", 8)).pack(anchor=tk.W)
 
         # Preview (show first few parsed numbers)
-        self.recipients_preview = ttk.Label(top_frame, text="", foreground="gray", font=("Arial", 8))
+        self.recipients_preview = ttk.Label(top_frame, text="", style="Muted.TLabel", font=("Arial", 8))
         self.recipients_preview.pack(anchor=tk.W, pady=2)
 
         # Delay
@@ -429,8 +479,14 @@ class App(tk.Tk):
         msg_frame = ttk.LabelFrame(self, text="📝 訊息內容", padding=5)
         msg_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
 
-        self.message_text = tk.Text(msg_frame, height=6, wrap=tk.WORD, font=("Arial", 10))
-        msg_scroll = ttk.Scrollbar(msg_frame, orient=tk.VERTICAL, command=self.message_text.yview)
+        msg_box = tk.Frame(msg_frame, bg=panel_bg, highlightbackground=border, highlightthickness=1, bd=0)
+        msg_box.pack(fill=tk.BOTH, expand=True)
+        self.message_text = tk.Text(
+            msg_box, height=6, wrap=tk.WORD, font=("Arial", 11),
+            bg=panel_bg, fg=text_fg, insertbackground=text_fg,
+            relief=tk.FLAT, bd=6, highlightthickness=0,
+        )
+        msg_scroll = tk.Scrollbar(msg_box, orient=tk.VERTICAL, command=self.message_text.yview)
         self.message_text.configure(yscrollcommand=msg_scroll.set)
         self.message_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         msg_scroll.pack(side=tk.RIGHT, fill=tk.Y)
@@ -459,12 +515,17 @@ class App(tk.Tk):
         log_frame = ttk.LabelFrame(self, text="📋 執行記錄", padding=5)
         log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
 
-        self.log_area = scrolledtext.ScrolledText(
-            log_frame, height=12, font=("Consolas", 9),
-            state=tk.DISABLED, bg="#1a1a2e", fg="#e0e0e0",
-            insertbackground="white"
+        log_box = tk.Frame(log_frame, bg="#142028", highlightbackground=border, highlightthickness=1, bd=0)
+        log_box.pack(fill=tk.BOTH, expand=True)
+        self.log_area = tk.Text(
+            log_box, height=12, font=("Menlo", 10),
+            state=tk.DISABLED, bg="#142028", fg="#e6edf3",
+            insertbackground="white", relief=tk.FLAT, bd=6, highlightthickness=0,
         )
-        self.log_area.pack(fill=tk.BOTH, expand=True)
+        log_scroll = tk.Scrollbar(log_box, orient=tk.VERTICAL, command=self.log_area.yview)
+        self.log_area.configure(yscrollcommand=log_scroll.set)
+        self.log_area.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        log_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
         # ── Status bar ──
         self.status_var = tk.StringVar(value="就緒 ✅")
@@ -559,7 +620,9 @@ class App(tk.Tk):
         return self.message_text.get("1.0", tk.END).strip()
 
     def get_delay(self) -> int:
-        return self.delay_var.get()
+        delay = parse_delay(self.delay_var.get())
+        self.delay_var.set(delay)
+        return delay
 
     def get_dry_run(self) -> bool:
         return self.dry_run_var.get()

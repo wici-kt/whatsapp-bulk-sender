@@ -8,6 +8,7 @@ from whatsapp_bulk_sender import (
     SendJob,
     ensure_private_file,
     normalize_phone,
+    parse_delay,
     parse_contacts,
     write_csv_report,
 )
@@ -34,11 +35,18 @@ class ContactParsingTests(unittest.TestCase):
 
 
 class JobAndSessionSafetyTests(unittest.TestCase):
+    def test_parse_delay_uses_safe_bounds_and_default(self):
+        self.assertEqual(parse_delay("2"), 5)
+        self.assertEqual(parse_delay("45"), 45)
+        self.assertEqual(parse_delay("999"), 120)
+        self.assertEqual(parse_delay("not a number"), 20)
+
     def test_send_job_copies_mutable_contacts(self):
         contacts = ["85291234567"]
-        job = SendJob.from_values(contacts, "hello", 20, True)
+        job = SendJob.from_values(contacts, "hello", "bad delay", True)
         contacts.append("447700900123")
         self.assertEqual(job.contacts, ("85291234567",))
+        self.assertEqual(job.delay_sec, 20)
         self.assertTrue(job.dry_run)
 
     def test_ensure_private_file_sets_owner_only_permissions(self):

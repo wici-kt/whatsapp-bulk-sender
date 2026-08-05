@@ -49,6 +49,16 @@ If Playwright reports missing Linux libraries:
 sudo .venv/bin/playwright install-deps chromium
 ```
 
+### macOS Tk note
+
+macOS may print this warning when using the system Python/Tk:
+
+```text
+DEPRECATION WARNING: The system version of Tk is deprecated...
+```
+
+The app suppresses that warning and forces a light Tk theme so the GUI remains visible on older macOS Tk builds. For the best long-term setup, use Python 3.10+ from python.org, Homebrew, pyenv, or conda instead of `/usr/bin/python3`.
+
 ## Usage
 
 ```bash
