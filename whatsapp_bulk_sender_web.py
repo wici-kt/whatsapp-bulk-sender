@@ -2,18 +2,21 @@
 """FastAPI browser UI for the local WhatsApp bulk sender."""
 
 import asyncio
+import secrets
 import threading
 import webbrowser
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from whatsapp_bulk_sender import (
+    ARTIFACTS_DIR,
     SendJob,
     WhatsAppBulkSender,
     normalize_phone,
@@ -23,18 +26,22 @@ from whatsapp_bulk_sender import (
 
 HOST = "127.0.0.1"
 PORT = 8765
+MAX_CONTACT_TEXT = 100_000
+MAX_CONTACTS = 500
+MAX_MESSAGE_LENGTH = 10_000
+CONTROL_TOKEN = secrets.token_urlsafe(32)
 
 
 class ParseContactsRequest(BaseModel):
-    text: str = ""
+    text: str = Field(default="", max_length=MAX_CONTACT_TEXT)
 
 
 class StartRequest(BaseModel):
     contacts: list[str] | str
-    message: str = ""
-    delay: int = Field(default=20)
-    dry_run: bool = True
-    consent_confirmed: bool = False
+    message: str = Field(default="", max_length=MAX_MESSAGE_LENGTH)
+    delay: int = Field(default=20, ge=5, le=120)
+    dry_run: StrictBool = True
+    consent_confirmed: StrictBool = False
 
 
 @dataclass
@@ -104,13 +111,16 @@ class JobState:
                     "current": self.current,
                     "total": self.total,
                     "percent": percent,
-                    "phone": self.current_phone,
                 },
                 "logs": list(self.logs),
-                "report_path": self.report_path,
+                "report_available": bool(self.report_path),
                 "report_url": "/api/report" if self.report_path else None,
                 "error": self.error,
             }
+
+    def report_file(self):
+        with self.lock:
+            return self.report_path
 
 
 class JobController:
@@ -138,6 +148,8 @@ class JobController:
             if self.task and not self.task.done():
                 raise RuntimeError("a sending job is already active")
             valid, invalid = parse_contacts(self._contacts_input(request.contacts))
+            if len(valid) > MAX_CONTACTS:
+                raise ValueError(f"a maximum of {MAX_CONTACTS} recipients is allowed")
             if not valid:
                 raise ValueError("at least one valid international phone number is required")
             if not request.dry_run and not request.message.strip():
@@ -151,12 +163,37 @@ class JobController:
             if invalid:
                 self.state.log(f"Ignored {len(invalid)} invalid contact(s): {', '.join(invalid[:10])}")
             self.runner = self.runner_factory()
-            self.task = asyncio.create_task(self.runner.run(job, self.state))
+            self.runner.running = True
+            self.runner.paused = False
+            self.task = asyncio.create_task(self._run_guarded(job))
             return self.status()
+
+    async def _run_guarded(self, job):
+        try:
+            await self.runner.run(job, self.state)
+        except asyncio.CancelledError:
+            self.state.finish(error="job cancelled during shutdown")
+            raise
+        except Exception as exc:
+            self.state.finish(error=str(exc))
+            self.state.log(f"Job task failed: {exc}")
 
     async def wait(self):
         if self.task:
             await self.task
+
+    async def shutdown(self):
+        if self.task and not self.task.done():
+            if self.runner:
+                self.runner.stop()
+            try:
+                await asyncio.wait_for(self.task, timeout=10)
+            except asyncio.TimeoutError:
+                self.task.cancel()
+                try:
+                    await self.task
+                except asyncio.CancelledError:
+                    pass
 
     def pause(self):
         if not self.state.snapshot()["running"] or not self.runner:
@@ -183,13 +220,42 @@ class JobController:
         return self.state.snapshot()
 
 
-app = FastAPI(title="WhatsApp Sender", docs_url=None, redoc_url=None)
 controller = JobController()
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    yield
+    await controller.shutdown()
+
+
+app = FastAPI(title="WhatsApp Sender", docs_url=None, redoc_url=None, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def local_security(request: Request, call_next):
+    host = request.headers.get("host", "").split(":", 1)[0].strip("[]")
+    if host not in {"127.0.0.1", "localhost", "::1", "testserver"}:
+        return HTMLResponse("Invalid host", status_code=400)
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        origin = request.headers.get("origin")
+        if origin and origin not in {f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"}:
+            return HTMLResponse("Invalid origin", status_code=403)
+        if request.headers.get("x-control-token") != CONTROL_TOKEN:
+            return HTMLResponse("Missing control token", status_code=403)
+    response = await call_next(request)
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+        "connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    )
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return HTMLResponse(INDEX_HTML)
+    return HTMLResponse(INDEX_HTML.replace("__CONTROL_TOKEN__", CONTROL_TOKEN))
 
 
 @app.post("/api/parse-contacts")
@@ -237,11 +303,12 @@ def status_api():
 
 @app.get("/api/report")
 def report_api():
-    report_path = controller.status().get("report_path")
+    report_path = controller.state.report_file()
     if not report_path:
         raise HTTPException(status_code=404, detail="no report is available")
     path = Path(report_path).resolve()
-    if not path.is_file() or path.suffix.lower() != ".csv":
+    artifacts = ARTIFACTS_DIR.resolve()
+    if not path.is_relative_to(artifacts) or not path.is_file() or path.suffix.lower() != ".csv":
         raise HTTPException(status_code=404, detail="report file was not found")
     return FileResponse(path, media_type="text/csv", filename=path.name)
 
@@ -285,16 +352,17 @@ INDEX_HTML = r'''<!doctype html>
 </div></div>
 </main><div id="toast" class="toast"></div>
 <script>
+const CONTROL_TOKEN='__CONTROL_TOKEN__';
 const $=id=>document.getElementById(id);let cleared=0;
-async function api(path,options={}){const r=await fetch(path,{headers:{'Content-Type':'application/json'},...options});const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data.detail||`Request failed (${r.status})`);return data}
+async function api(path,options={}){const r=await fetch(path,{headers:{'Content-Type':'application/json','X-Control-Token':CONTROL_TOKEN},...options});const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data.detail||`Request failed (${r.status})`);return data}
 function toast(msg){$('toast').textContent=msg;$('toast').classList.add('show');setTimeout(()=>$('toast').classList.remove('show'),3500)}
-async function validate(){try{const d=await api('/api/parse-contacts',{method:'POST',body:JSON.stringify({text:$('contacts').value})});$('parseResult').innerHTML=`<span class="good">${d.valid_count} valid</span>${d.invalid_count?` <span class="bad">${d.invalid_count} ignored: ${d.invalid.slice(0,5).join(', ')}</span>`:''}`;return d}catch(e){toast(e.message)}}
+async function validate(){try{const d=await api('/api/parse-contacts',{method:'POST',body:JSON.stringify({text:$('contacts').value})});const box=$('parseResult');box.textContent='';const good=document.createElement('span');good.className='good';good.textContent=`${d.valid_count} valid`;box.append(good);if(d.invalid_count){const bad=document.createElement('span');bad.className='bad';bad.textContent=` ${d.invalid_count} ignored: ${d.invalid.join(', ')}`;box.append(bad)}return d}catch(e){toast(e.message)}}
 $('validate').onclick=validate;$('file').onchange=async e=>{const f=e.target.files[0];if(f){$('contacts').value=await f.text();validate()}};
 $('dryRun').onchange=()=>{const live=!$('dryRun').checked;$('consentBox').classList.toggle('show',live);$('start').textContent=live?'Start live send':'Start dry run';if(!live)$('consent').checked=false};
 $('start').onclick=async()=>{const live=!$('dryRun').checked;if(live&&!$('consent').checked){toast('Confirm recipient consent before a live send.');return}try{await api('/api/start',{method:'POST',body:JSON.stringify({contacts:$('contacts').value,message:$('message').value,delay:Number($('delay').value),dry_run:!live,consent_confirmed:$('consent').checked})});cleared=0;await poll()}catch(e){toast(e.message)}};
 for(const action of ['pause','resume','stop'])$(action).onclick=async()=>{try{await api(`/api/${action}`,{method:'POST'});await poll()}catch(e){toast(e.message)}};
-$('clear').onclick=()=>{cleared=Number.MAX_SAFE_INTEGER;$('logs').textContent='View cleared. New status updates will restore logs.'};
-async function poll(){try{const s=await api('/api/status');const active=s.running,paused=s.paused;$('dot').classList.toggle('live',active);$('stateText').textContent=active?(paused?'Paused':s.stopping?'Stopping':'Running'):(s.error?'Completed with error':'Ready');$('pct').textContent=`${s.progress.percent}%`;$('count').textContent=`${s.progress.current} / ${s.progress.total}`;$('bar').style.width=`${s.progress.percent}%`;$('phone').textContent=s.progress.phone||'No active recipient';$('start').disabled=active;$('pause').disabled=!active||paused;$('resume').disabled=!active||!paused;$('stop').disabled=!active;if(s.logs.length>cleared){$('logs').textContent=s.logs.join('\n')||'Waiting for a job.';$('logs').scrollTop=$('logs').scrollHeight}const has=!!s.report_path;$('report').classList.toggle('show',has);$('reportPath').textContent=s.report_path||''}catch(e){$('stateText').textContent='Disconnected'}}
+$('clear').onclick=()=>{cleared=null;$('logs').textContent='View cleared. New activity will appear here.'};
+async function poll(){try{const s=await api('/api/status');const active=s.running,paused=s.paused;$('dot').classList.toggle('live',active);$('stateText').textContent=active?(paused?'Paused':s.stopping?'Stopping':'Running'):(s.error?'Completed with error':'Ready');$('pct').textContent=`${s.progress.percent}%`;$('count').textContent=`${s.progress.current} / ${s.progress.total}`;$('bar').style.width=`${s.progress.percent}%`;$('phone').textContent=active?'Processing recipients':'No active recipient';$('start').disabled=active;$('pause').disabled=!active||paused;$('resume').disabled=!active||!paused;$('stop').disabled=!active;if(cleared===null)cleared=s.logs.length;if(s.logs.length>cleared){$('logs').textContent=s.logs.slice(cleared).join('\n')||'Waiting for a job.';$('logs').scrollTop=$('logs').scrollHeight}const has=!!s.report_available;$('report').classList.toggle('show',has);$('reportPath').textContent=has?'Report ready for download':''}catch(e){$('stateText').textContent='Disconnected'}}
 setInterval(poll,750);poll();
 </script></body></html>'''
 

@@ -87,16 +87,25 @@ def parse_contacts(raw: str):
     return valid, invalid
 
 
+def ensure_private_directory(path):
+    """Create an owner-only artifact directory on POSIX systems."""
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        path.chmod(0o700)
+    return path
+
+
 def write_csv_report(rows, directory=None):
-    """Write a UTF-8 CSV delivery report and return its absolute path."""
-    report_dir = Path(directory) if directory else ARTIFACTS_DIR
-    report_dir.mkdir(parents=True, exist_ok=True)
+    """Write a private UTF-8 CSV delivery report and return its absolute path."""
+    report_dir = ensure_private_directory(directory or ARTIFACTS_DIR)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     path = report_dir / f"send-report-{stamp}.csv"
     with path.open("w", newline="", encoding="utf-8-sig") as handle:
         writer = csv.DictWriter(handle, fieldnames=REPORT_FIELDS)
         writer.writeheader()
         writer.writerows(rows)
+    ensure_private_file(path)
     return str(path.resolve())
 
 
@@ -167,11 +176,12 @@ class WhatsAppBulkSender:
         return None
 
     async def _save_failure_screenshot(self, phone: str):
-        ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+        ensure_private_directory(ARTIFACTS_DIR)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         path = ARTIFACTS_DIR / f"error-{phone}-{stamp}.png"
         try:
             await self.page.screenshot(path=str(path), full_page=True)
+            ensure_private_file(path)
             self.log(f"Failure screenshot: {path.resolve()}")
         except Exception as exc:
             self.log(f"Could not save failure screenshot: {exc}")
@@ -255,8 +265,6 @@ class WhatsAppBulkSender:
     async def run(self, job: SendJob, state):
         """Run one job, update state, and always produce a CSV report."""
         self.state = state
-        self.running = True
-        self.paused = False
         state.set_total(len(job.contacts))
         report_rows = []
         processed = set()
@@ -321,8 +329,15 @@ class WhatsAppBulkSender:
                 if phone not in processed:
                     reason = fatal_error or ("stopped by user" if not self.running else "not processed")
                     report_rows.append(_report_row(phone, "failed", reason))
-            report_path = write_csv_report(report_rows)
-            self.running = False
-            self.paused = False
-            state.finish(report_path=report_path, error=fatal_error)
-            self.log(f"CSV report ready: {report_path}")
+            report_path = ""
+            try:
+                report_path = write_csv_report(report_rows)
+                self.log(f"CSV report ready: {report_path}")
+            except Exception as exc:
+                report_error = f"could not write CSV report: {exc}"
+                fatal_error = f"{fatal_error}; {report_error}" if fatal_error else report_error
+                self.log(report_error)
+            finally:
+                self.running = False
+                self.paused = False
+                state.finish(report_path=report_path, error=fatal_error)

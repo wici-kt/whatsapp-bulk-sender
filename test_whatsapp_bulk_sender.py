@@ -72,6 +72,8 @@ class ReportTests(unittest.TestCase):
                 reader = csv.DictReader(handle)
                 self.assertEqual(reader.fieldnames, ["phone", "status", "reason", "timestamp"])
                 self.assertEqual(list(reader), rows)
+            if os.name == "posix":
+                self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

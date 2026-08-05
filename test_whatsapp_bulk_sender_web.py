@@ -3,8 +3,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from fastapi.testclient import TestClient
 from whatsapp_bulk_sender import parse_delay
-from whatsapp_bulk_sender_web import JobController, StartRequest, app
+from whatsapp_bulk_sender_web import CONTROL_TOKEN, JobController, StartRequest, app
 
 
 class FakeRunner:
@@ -57,6 +58,8 @@ class WebStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(status["running"])
         self.assertEqual(status["progress"]["current"], 1)
         self.assertEqual(status["report_url"], "/api/report")
+        self.assertNotIn("report_path", status)
+        self.assertNotIn("phone", status["progress"])
 
     async def test_controller_rejects_second_active_job(self):
         gate = asyncio.Event()
@@ -95,14 +98,79 @@ class WebStateTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "message"):
             await controller.start(no_message)
 
+    async def test_immediate_pause_and_stop_are_not_lost(self):
+        gate = asyncio.Event()
+
+        class StartupRunner(FakeRunner):
+            async def run(self, job, state):
+                await asyncio.sleep(0)
+                await gate.wait()
+                state.finish()
+
+        request = StartRequest(
+            contacts=["85291234567"], message="", delay=20,
+            dry_run=True, consent_confirmed=False,
+        )
+        controller = JobController(runner_factory=StartupRunner)
+        await controller.start(request)
+        controller.pause()
+        self.assertTrue(controller.runner.paused)
+        controller.stop()
+        self.assertFalse(controller.runner.running)
+        gate.set()
+        await controller.wait()
+
+    async def test_runner_exception_clears_running_state(self):
+        class FailingRunner(FakeRunner):
+            async def run(self, job, state):
+                raise RuntimeError("runner exploded")
+
+        controller = JobController(runner_factory=FailingRunner)
+        request = StartRequest(
+            contacts=["85291234567"], message="", delay=20,
+            dry_run=True, consent_confirmed=False,
+        )
+        await controller.start(request)
+        await controller.wait()
+        status = controller.status()
+        self.assertFalse(status["running"])
+        self.assertIn("runner exploded", status["error"])
+
 
 class WebAppSmokeTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(app)
+        self.headers = {"X-Control-Token": CONTROL_TOKEN}
+
     def test_routes_are_registered(self):
         paths = {route.path for route in app.routes}
         self.assertTrue({
             "/", "/api/parse-contacts", "/api/start", "/api/pause",
             "/api/resume", "/api/stop", "/api/status", "/api/report",
         } <= paths)
+
+    def test_mutating_api_requires_control_token_and_valid_origin(self):
+        payload = {"text": "+852 9123 4567"}
+        self.assertEqual(self.client.post("/api/parse-contacts", json=payload).status_code, 403)
+        response = self.client.post(
+            "/api/parse-contacts", json=payload, headers={
+                **self.headers, "Origin": "https://malicious.example",
+            },
+        )
+        self.assertEqual(response.status_code, 403)
+        response = self.client.post("/api/parse-contacts", json=payload, headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+
+    def test_invalid_host_is_rejected(self):
+        response = self.client.get("/api/status", headers={"Host": "evil.example"})
+        self.assertEqual(response.status_code, 400)
+
+    def test_ui_uses_text_content_and_embeds_control_token(self):
+        html = self.client.get("/").text
+        self.assertIn(CONTROL_TOKEN, html)
+        self.assertNotIn("parseResult').innerHTML", html)
+        self.assertIn("d.invalid.join(', ')", html)
+        self.assertNotIn("Number.MAX_SAFE_INTEGER", html)
 
 
 if __name__ == "__main__":
