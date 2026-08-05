@@ -41,11 +41,11 @@ class SendJob:
 
 
 def parse_delay(value) -> int:
-    """Parse and clamp delay to the conservative 5-120 second range."""
+    """Parse and clamp delay to 5-120 seconds, defaulting invalid input to 20."""
     try:
         delay = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("delay must be a whole number") from exc
+    except (TypeError, ValueError):
+        delay = 20
     return max(5, min(120, delay))
 
 

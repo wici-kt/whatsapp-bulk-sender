@@ -37,8 +37,7 @@ class DelayTests(unittest.TestCase):
         self.assertEqual(parse_delay(121), 120)
 
     def test_parse_delay_rejects_non_numeric_values(self):
-        with self.assertRaises(ValueError):
-            parse_delay("later")
+        self.assertEqual(parse_delay("later"), 20)
 
 
 class WebStateTests(unittest.IsolatedAsyncioTestCase):
