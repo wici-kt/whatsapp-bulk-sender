@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
+from typing import Union
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
@@ -37,7 +38,7 @@ class ParseContactsRequest(BaseModel):
 
 
 class StartRequest(BaseModel):
-    contacts: list[str] | str
+    contacts: Union[list[str], str]
     message: str = Field(default="", max_length=MAX_MESSAGE_LENGTH)
     delay: int = Field(default=20, ge=5, le=120)
     dry_run: StrictBool = True
