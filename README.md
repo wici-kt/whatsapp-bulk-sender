@@ -27,9 +27,109 @@ A local browser control panel for sending individual, non-forwarded messages thr
 - Failure screenshots and reports saved under `artifacts/`
 - Light and dark appearance based on the operating-system preference
 
+## 快速開始（macOS）
+
+以下指令適用於 Apple Silicon 及 Intel Mac。請在 Terminal 逐行執行：
+
+```bash
+cd /Users/wici/Documents/GitHub
+git clone https://github.com/wici-kt/whatsapp-bulk-sender.git
+cd whatsapp-bulk-sender
+
+/usr/bin/python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python -m playwright install chromium
+python whatsapp_bulk_sender_web.py
+```
+
+> 如果之前已經 clone，毋須再 clone。進入專案後執行 `git pull`，再由 `source .venv/bin/activate` 繼續。
+
+啟動後，控制介面會自動在預設瀏覽器開啟：
+
+```text
+http://127.0.0.1:8765
+```
+
+這個頁面只是本機控制台；真正的 WhatsApp Web 會在另一個可見 Chromium 視窗中運作。保持 Terminal 及 Chromium 視窗開啟。完成後在 Terminal 按 `Ctrl+C` 關閉伺服器。
+
+### 日後再次啟動
+
+```bash
+cd /Users/wici/Documents/GitHub/whatsapp-bulk-sender
+source .venv/bin/activate
+python whatsapp_bulk_sender_web.py
+```
+
+或者毋須先 activate：
+
+```bash
+cd /Users/wici/Documents/GitHub/whatsapp-bulk-sender
+.venv/bin/python whatsapp_bulk_sender_web.py
+```
+
+## 使用方法
+
+1. 在 **Recipients** 每行貼上一個連國際區號的電話號碼，或匯入 `.txt` 檔案。
+2. 按 **Validate**；程式會正規化、去除重複號碼，並列出無效項目。
+3. 輸入訊息，並設定 5–120 秒延遲。
+4. 第一次測試請保持 **Dry run** 開啟。Dry run 只會檢查及開啟對話，不會輸入或發送訊息。
+5. 按 **Start dry run**。如 Chromium 顯示 QR code，使用手機 WhatsApp 的「已連結裝置」掃描。
+6. 執行期間可 Pause、Resume 或 Stop，並可在控制台查看進度及 logs。
+7. 完成後可下載 CSV 報告；報告及失敗 screenshots 位於 `artifacts/`。
+
+正式發送前，請先關閉 Dry run、確認所有收件人已授權接收訊息，並勾選明確同意選項。建議先只用自己的號碼測試。
+
+## WhatsApp 登入保存
+
+正常情況只需在第一次使用時掃描 QR code。程式會在專案目錄保存：
+
+```text
+.whatsapp_browser_profile/
+whatsapp_session.json
+```
+
+日後從**同一個專案目錄**啟動時，程式會重用登入狀態。請勿刪除、搬移、上載或分享這兩個位置；它們已加入 `.gitignore`，不會提交到 GitHub。
+
+以下情況仍可能需要重新掃描：
+
+- 在 WhatsApp Web 登出；
+- 手機 WhatsApp 解除連結該裝置；
+- 刪除或清理上述登入檔案；
+- 改用另一份 project copy、macOS 帳戶或電腦；
+- WhatsApp 使已連結 session 失效。
+
+## 常見問題
+
+### `ModuleNotFoundError: No module named 'uvicorn'`
+
+代表沒有使用安裝了 dependencies 的 virtual environment：
+
+```bash
+cd /Users/wici/Documents/GitHub/whatsapp-bulk-sender
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python whatsapp_bulk_sender_web.py
+```
+
+### `TypeError: unsupported operand type(s) for |`
+
+先更新 repository；這個 Python 3.9 相容問題已修正：
+
+```bash
+git pull
+source .venv/bin/activate
+python whatsapp_bulk_sender_web.py
+```
+
+### 網頁沒有自動開啟
+
+手動前往 <http://127.0.0.1:8765>。如果顯示連線失敗，檢查 Terminal 是否仍然顯示 Uvicorn 正在運行。
+
 ## Requirements
 
-- Python 3.10+
+- Python 3.9+
 - A graphical desktop session
 - Chromium installed by Playwright
 
