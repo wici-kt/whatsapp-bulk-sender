@@ -24,6 +24,7 @@ except ImportError:
 BASE_DIR = Path(__file__).resolve().parent
 WHATSAPP_URL = "https://web.whatsapp.com"
 SESSION_FILE = BASE_DIR / "whatsapp_session.json"
+PROFILE_DIR = BASE_DIR / ".whatsapp_browser_profile"
 ARTIFACTS_DIR = BASE_DIR / "artifacts"
 REPORT_FIELDS = ["phone", "status", "reason", "timestamp"]
 
@@ -276,24 +277,19 @@ class WhatsAppBulkSender:
             mode = "dry run" if job.dry_run else "live send"
             self.log(f"Starting {mode} for {len(job.contacts)} contact(s)")
             async with async_playwright() as playwright:
-                self.browser = await playwright.chromium.launch(
-                    headless=False,
-                    args=["--disable-blink-features=AutomationControlled"],
-                )
                 options = {
+                    "headless": False,
                     "viewport": {"width": 1280, "height": 760},
                     "locale": "zh-HK",
+                    "args": ["--disable-blink-features=AutomationControlled"],
                 }
-                if SESSION_FILE.exists():
-                    options["storage_state"] = str(SESSION_FILE)
-                try:
-                    self.context = await self.browser.new_context(**options)
-                    if "storage_state" in options:
-                        self.log("Restored saved WhatsApp session")
-                except Exception as exc:
-                    self.log(f"Saved session was invalid; logging in again: {exc}")
-                    options.pop("storage_state", None)
-                    self.context = await self.browser.new_context(**options)
+                had_profile = PROFILE_DIR.is_dir() and any(PROFILE_DIR.iterdir())
+                ensure_private_directory(PROFILE_DIR)
+                self.context = await playwright.chromium.launch_persistent_context(
+                    str(PROFILE_DIR), **options
+                )
+                if had_profile:
+                    self.log("Restored persistent WhatsApp browser profile")
 
                 self.page = await self.context.new_page()
                 await self.page.goto(WHATSAPP_URL)
@@ -320,9 +316,9 @@ class WhatsAppBulkSender:
             fatal_error = str(exc)
             self.log(f"Run failed: {exc}")
         finally:
-            if self.browser:
+            if self.context:
                 try:
-                    await self.browser.close()
+                    await self.context.close()
                 except Exception:
                     pass
             for phone in job.contacts:

@@ -7,6 +7,7 @@ venv/
 # WhatsApp login/session data (sensitive)
 whatsapp_session.json
 *.session.json
+.whatsapp_browser_profile/
 
 # Recipient lists and local exports
 recipients*.txt

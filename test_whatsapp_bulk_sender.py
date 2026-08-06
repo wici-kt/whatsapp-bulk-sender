@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from whatsapp_bulk_sender import (
+    PROFILE_DIR,
     SendJob,
     ensure_private_file,
     normalize_phone,
@@ -35,6 +36,11 @@ class ContactParsingTests(unittest.TestCase):
 
 
 class JobAndSessionSafetyTests(unittest.TestCase):
+    def test_persistent_profile_is_private_and_gitignored(self):
+        self.assertEqual(PROFILE_DIR.name, ".whatsapp_browser_profile")
+        gitignore = (Path(__file__).parent / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn(".whatsapp_browser_profile/", gitignore)
+
     def test_parse_delay_uses_safe_bounds_and_default(self):
         self.assertEqual(parse_delay("2"), 5)
         self.assertEqual(parse_delay("45"), 45)

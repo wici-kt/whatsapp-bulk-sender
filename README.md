@@ -23,7 +23,7 @@ A local browser control panel for sending individual, non-forwarded messages thr
 - Start, pause, resume, and stop controls
 - Live progress and logs via local status polling
 - CSV report download after each run
-- Complete Playwright storage state saved privately in `whatsapp_session.json`
+- Reusable login state saved in `whatsapp_session.json` and a private persistent Chromium profile
 - Failure screenshots and reports saved under `artifacts/`
 - Light and dark appearance based on the operating-system preference
 
@@ -110,7 +110,9 @@ The server binds to `127.0.0.1` only. It is not intended to be exposed to a netw
 
 ## Sensitive files
 
-`whatsapp_session.json` contains reusable login state including cookies and local storage. On POSIX systems the app restricts it to owner-only permissions (`0600`). It and `artifacts/` are excluded from Git. Never share either location without reviewing its contents.
+`whatsapp_session.json` and `.whatsapp_browser_profile/` contain reusable WhatsApp login state. The persistent Chromium profile also preserves browser-managed data such as IndexedDB, making repeat QR prompts less likely than storage-state cookies alone. On POSIX systems the app restricts the session file to `0600` and the profile directory to `0700`. Both locations and `artifacts/` are excluded from Git. Never share them.
+
+Normally, you scan the QR code only on the first run. Later runs reuse the same profile. WhatsApp can still require a fresh scan if you log out, unlink the device in WhatsApp, clear/delete either saved-login location, change project copies, or WhatsApp expires the linked session.
 
 ## Tests
 
