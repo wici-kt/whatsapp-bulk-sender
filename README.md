@@ -17,11 +17,14 @@ A local browser control panel for sending individual, non-forwarded messages thr
 - Paste numbers or import a `.txt` recipient list
 - Normalize international numbers to digits only
 - Validate and deduplicate contacts; display ignored values
-- Delay bounded to 5-120 seconds
+- Delay bounded to 1-10 seconds
+- Send images, videos, or other file attachments for live sends
+- Preview selected media and the caption before starting a job
 - Dry-run mode enabled by default
 - Explicit recipient-consent confirmation before live sending
 - Start, pause, resume, and stop controls
 - Live progress and logs via local status polling
+- CSV report displayed in the page, including the message/caption column
 - CSV report download after each run
 - Reusable login state saved in `whatsapp_session.json` and a private persistent Chromium profile
 - Failure screenshots and reports saved under `artifacts/`
@@ -73,11 +76,11 @@ cd /Users/wici/Documents/GitHub/whatsapp-bulk-sender
 
 1. 在 **Recipients** 每行貼上一個連國際區號的電話號碼，或匯入 `.txt` 檔案。
 2. 按 **Validate**；程式會正規化、去除重複號碼，並列出無效項目。
-3. 輸入訊息，並設定 5–120 秒延遲。
+3. 輸入訊息或 caption，並設定 1–10 秒延遲；如要附加檔案，按 **Choose files** 選取圖片、影片或文件。
 4. 第一次測試請保持 **Dry run** 開啟。Dry run 只會檢查及開啟對話，不會輸入或發送訊息。
-5. 按 **Start dry run**。如 Chromium 顯示 QR code，使用手機 WhatsApp 的「已連結裝置」掃描。
+5. 如選了圖片或影片，下方 **Preview** 會顯示縮圖；確認 caption 和附件沒問題後，按 **Start dry run**。如 Chromium 顯示 QR code，使用手機 WhatsApp 的「已連結裝置」掃描。
 6. 執行期間可 Pause、Resume 或 Stop，並可在控制台查看進度及 logs。
-7. 完成後可下載 CSV 報告；報告及失敗 screenshots 位於 `artifacts/`。
+7. 完成後頁面會直接顯示 CSV 報告，也可下載；報告及失敗 screenshots 位於 `artifacts/`。
 
 正式發送前，請先關閉 Dry run、確認所有收件人已授權接收訊息，並勾選明確同意選項。建議先只用自己的號碼測試。
 
@@ -171,6 +174,32 @@ http://127.0.0.1:8765
 
 If it does not open, visit that address manually. Keep the terminal window running while using the app. Press `Ctrl+C` to stop the local server.
 
+## Install and run a packaged desktop app (PyInstaller)
+
+To create a double-clickable local app instead of running Python directly, use the packaging files in `pyinstaller/`.
+
+macOS or Linux:
+
+```bash
+./pyinstaller/build.sh
+```
+
+Windows:
+
+```bat
+pyinstaller\build.bat
+```
+
+The packaged app is written to `dist/WhatsAppSender/`. Launch the `WhatsAppSender` executable from there. It starts the same local server and opens the control panel at `http://127.0.0.1:8765`.
+
+The current PyInstaller bundle packages the Python code and Playwright driver, but it does not copy the Playwright Chromium browser into the app. The target machine still needs Playwright Chromium installed, for example by running:
+
+```bash
+python -m playwright install chromium
+```
+
+See `pyinstaller/README.md` for platform-specific build notes and the remaining limitation.
+
 ## Safe first test
 
 1. Paste only your own WhatsApp number, including country code.
@@ -199,12 +228,14 @@ The backend converts accepted contacts to digits only, removes duplicates, and r
 |---|---|---|
 | `GET` | `/` | Browser UI |
 | `POST` | `/api/parse-contacts` | Validate and normalize contacts |
+| `POST` | `/api/upload` | Upload attachments before starting a job |
 | `POST` | `/api/start` | Start one job |
 | `POST` | `/api/pause` | Pause between operations |
 | `POST` | `/api/resume` | Resume a paused job |
 | `POST` | `/api/stop` | Request a stop |
 | `GET` | `/api/status` | Progress, logs, errors, report state |
 | `GET` | `/api/report` | Download the latest CSV report |
+| `GET` | `/api/report/view` | Read the latest CSV report as JSON for the page |
 
 The server binds to `127.0.0.1` only. It is not intended to be exposed to a network.
 
@@ -218,7 +249,7 @@ Normally, you scan the QR code only on the first run. Later runs reuse the same 
 
 ```bash
 python3 -m py_compile whatsapp_bulk_sender.py whatsapp_bulk_sender_web.py test_whatsapp_bulk_sender.py test_whatsapp_bulk_sender_web.py
-python3 -m unittest -v
+.venv/bin/python -m unittest discover -v
 ```
 
 ## Limitations
