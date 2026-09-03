@@ -2,6 +2,7 @@
 """FastAPI browser UI for the local WhatsApp bulk sender."""
 
 import asyncio
+import csv
 import secrets
 import threading
 import webbrowser
@@ -12,15 +13,18 @@ from threading import Lock
 from typing import Union
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field, StrictBool
 
 from whatsapp_bulk_sender import (
     ARTIFACTS_DIR,
+    ATTACHMENTS_DIR,
+    REPORT_FIELDS,
     SendJob,
     WhatsAppBulkSender,
-    normalize_phone,
+    ensure_private_file,
+    ensure_private_directory,
     parse_contacts,
     parse_delay,
 )
@@ -30,6 +34,8 @@ PORT = 8765
 MAX_CONTACT_TEXT = 100_000
 MAX_CONTACTS = 500
 MAX_MESSAGE_LENGTH = 10_000
+MAX_ATTACHMENTS = 10
+MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
 CONTROL_TOKEN = secrets.token_urlsafe(32)
 
 
@@ -40,9 +46,10 @@ class ParseContactsRequest(BaseModel):
 class StartRequest(BaseModel):
     contacts: Union[list[str], str]
     message: str = Field(default="", max_length=MAX_MESSAGE_LENGTH)
-    delay: int = Field(default=20, ge=5, le=120)
+    delay: int = Field(default=3, ge=1, le=10)
     dry_run: StrictBool = True
     consent_confirmed: StrictBool = False
+    attachments: list[str] = Field(default_factory=list)
 
 
 @dataclass
@@ -138,6 +145,12 @@ class JobController:
             return value
         return "\n".join(str(item) for item in value)
 
+    @staticmethod
+    def _attachments_input(value):
+        if isinstance(value, str):
+            return [value]
+        return [str(item) for item in (value or []) if str(item).strip()]
+
     async def start(self, request: StartRequest):
         async with self._lock:
             if self.task and self.task.done():
@@ -153,16 +166,34 @@ class JobController:
                 raise ValueError(f"a maximum of {MAX_CONTACTS} recipients is allowed")
             if not valid:
                 raise ValueError("at least one valid international phone number is required")
-            if not request.dry_run and not request.message.strip():
-                raise ValueError("message is required for a live send")
+
+            attachments = self._attachments_input(request.attachments)
+            if len(attachments) > MAX_ATTACHMENTS:
+                raise ValueError(f"a maximum of {MAX_ATTACHMENTS} attachments is allowed")
+            attachment_root = ATTACHMENTS_DIR.resolve()
+            attachment_paths = []
+            for raw_path in attachments:
+                path = Path(raw_path).resolve()
+                if not path.is_relative_to(attachment_root) or not path.is_file():
+                    raise ValueError(
+                        "one or more attachment paths are invalid; upload files through the web UI"
+                    )
+                attachment_paths.append(str(path))
+
+            if not request.dry_run and not request.message.strip() and not attachment_paths:
+                raise ValueError("message is required for a live send when no attachment is provided")
             if not request.dry_run and not request.consent_confirmed:
                 raise ValueError("recipient consent confirmation is required for a live send")
             delay = parse_delay(request.delay)
-            job = SendJob.from_values(valid, request.message, delay, request.dry_run)
+            job = SendJob.from_values(
+                valid, request.message, delay, request.dry_run, attachment_paths
+            )
             self.state.reset()
             self.state.set_total(len(valid))
             if invalid:
                 self.state.log(f"Ignored {len(invalid)} invalid contact(s): {', '.join(invalid[:10])}")
+            if attachment_paths:
+                self.state.log(f"Ready to attach {len(attachment_paths)} file(s)")
             self.runner = self.runner_factory()
             self.runner.running = True
             self.runner.paused = False
@@ -265,6 +296,28 @@ def parse_contacts_api(request: ParseContactsRequest):
     return {"valid": valid, "invalid": invalid, "valid_count": len(valid), "invalid_count": len(invalid)}
 
 
+@app.post("/api/upload")
+async def upload_api(files: list[UploadFile] = File(...)):
+    if not files:
+        raise HTTPException(status_code=400, detail="no files were uploaded")
+    if len(files) > MAX_ATTACHMENTS:
+        raise HTTPException(status_code=400, detail=f"a maximum of {MAX_ATTACHMENTS} files is allowed")
+
+    upload_dir = ensure_private_directory(ATTACHMENTS_DIR)
+    saved = []
+    for upload in files:
+        data = await upload.read()
+        if len(data) > MAX_ATTACHMENT_BYTES:
+            raise HTTPException(status_code=413, detail=f"{upload.filename} is larger than 100 MB")
+        original_name = Path(upload.filename or "attachment").name
+        dest = upload_dir / f"{secrets.token_hex(6)}-{original_name}"
+        dest.write_bytes(data)
+        ensure_private_file(dest)
+        saved.append({"name": original_name, "path": str(dest.resolve())})
+
+    return {"files": saved}
+
+
 @app.post("/api/start")
 async def start_api(request: StartRequest):
     try:
@@ -302,16 +355,37 @@ def status_api():
     return controller.status()
 
 
-@app.get("/api/report")
-def report_api():
+def _resolved_report_path():
     report_path = controller.state.report_file()
     if not report_path:
-        raise HTTPException(status_code=404, detail="no report is available")
+        return None
     path = Path(report_path).resolve()
     artifacts = ARTIFACTS_DIR.resolve()
     if not path.is_relative_to(artifacts) or not path.is_file() or path.suffix.lower() != ".csv":
-        raise HTTPException(status_code=404, detail="report file was not found")
+        return None
+    return path
+
+
+@app.get("/api/report")
+def report_api():
+    path = _resolved_report_path()
+    if path is None:
+        raise HTTPException(status_code=404, detail="no report is available")
     return FileResponse(path, media_type="text/csv", filename=path.name)
+
+
+@app.get("/api/report/view")
+def report_view_api():
+    path = _resolved_report_path()
+    if path is None:
+        raise HTTPException(status_code=404, detail="no report is available")
+    try:
+        with path.open(newline="", encoding="utf-8-sig") as handle:
+            reader = csv.DictReader(handle)
+            rows = [row for row in reader]
+        return {"columns": reader.fieldnames or REPORT_FIELDS, "rows": rows}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"could not read report: {exc}") from exc
 
 
 def open_browser():
@@ -342,29 +416,37 @@ INDEX_HTML = r'''<!doctype html>
 <section class="panel form">
 <h2 class="panel-title">Compose run</h2>
 <div class="field"><label for="contacts">Recipients</label><textarea id="contacts" placeholder="+852 9123 4567&#10;+44 7700 900123" spellcheck="false"></textarea><div class="file-row"><label class="file-label" for="file">Import .txt</label><input id="file" type="file" accept=".txt,text/plain"><button class="secondary" id="validate" type="button">Validate</button></div><div id="parseResult" class="parse hint">One international number per line.</div></div>
-<div class="field"><label for="message">Message</label><textarea id="message" placeholder="Enter the message for a live send. Dry runs do not type or send it."></textarea></div>
-<div class="row"><div class="field"><label for="delay">Delay in seconds</label><input id="delay" type="number" min="5" max="120" value="20"><div class="hint">Bounded from 5 to 120 seconds.</div></div><div class="field"><label>Safety mode</label><div class="toggle"><div><strong>Dry run</strong><span>Open chats without typing or sending.</span></div><label class="switch"><input id="dryRun" type="checkbox" checked><i class="slider"></i></label></div></div></div>
+<div class="field"><label for="message">Message or caption</label><textarea id="message" placeholder="Optional when sending an attachment. Dry runs never type or send it."></textarea></div>
+<div class="field"><label for="attachments">Attachments</label><div class="file-row"><label class="file-label" for="attachments">Choose files</label><input id="attachments" type="file" multiple><span id="attachmentInfo" class="hint">Optional images, videos, or other files. Uploaded before sending.</span></div></div>
+<div class="field" id="previewBox" style="display:none"><label>Preview</label><div id="attachmentPreviews" class="file-row" style="flex-wrap:wrap"></div><div id="messagePreview" class="hint"></div></div>
+<div class="row"><div class="field"><label for="delay">Delay in seconds</label><input id="delay" type="number" min="1" max="10" value="3"><div class="hint">Bounded from 1 to 10 seconds.</div></div><div class="field"><label>Safety mode</label><div class="toggle"><div><strong>Dry run</strong><span>Open chats without typing or sending.</span></div><label class="switch"><input id="dryRun" type="checkbox" checked><i class="slider"></i></label></div></div></div>
 <label id="consentBox" class="consent"><input id="consent" type="checkbox"> I confirm every recipient explicitly consented to receive this message.</label>
 <div class="actions"><button id="start" class="primary">Start dry run</button><button id="pause" class="secondary" disabled>Pause</button><button id="resume" class="secondary" disabled>Resume</button><button id="stop" class="danger" disabled>Stop</button></div>
 </section>
 <div class="right">
 <section class="panel progress-panel"><div class="progress-head"><div><span>PROGRESS</span><br><b id="pct">0%</b></div><span id="count">0 / 0</span></div><div class="bar"><div id="bar"></div></div><div id="phone" class="phone">No active recipient</div></section>
-<section class="panel logs-panel"><div class="logs-head"><b>Live activity</b><button id="clear" class="secondary">Clear view</button></div><pre id="logs" class="logs">Waiting for a job.</pre><div id="report" class="report"><b>CSV report</b><br><span id="reportPath"></span><br><a href="/api/report">Download report</a></div></section>
+<section class="panel logs-panel"><div class="logs-head"><b>Live activity</b><button id="clear" class="secondary">Clear view</button></div><pre id="logs" class="logs">Waiting for a job.</pre><div id="report" class="report"><b>CSV report</b><br><span id="reportPath"></span><br><a href="/api/report">Download report</a><div id="reportTableWrap" class="report-table"></div></div></section>
 </div></div>
 </main><div id="toast" class="toast"></div>
 <script>
 const CONTROL_TOKEN='__CONTROL_TOKEN__';
-const $=id=>document.getElementById(id);let cleared=0;
-async function api(path,options={}){const r=await fetch(path,{headers:{'Content-Type':'application/json','X-Control-Token':CONTROL_TOKEN},...options});const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data.detail||`Request failed (${r.status})`);return data}
+const $=id=>document.getElementById(id);let cleared=0;let attachmentPaths=[];let reportLoaded=false;
+async function api(path,options={}){const headers={'X-Control-Token':CONTROL_TOKEN};if(!(options.body instanceof FormData))headers['Content-Type']='application/json';const r=await fetch(path,{headers,...options});const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data.detail||`Request failed (${r.status})`);return data}
 function toast(msg){$('toast').textContent=msg;$('toast').classList.add('show');setTimeout(()=>$('toast').classList.remove('show'),3500)}
 async function validate(){try{const d=await api('/api/parse-contacts',{method:'POST',body:JSON.stringify({text:$('contacts').value})});const box=$('parseResult');box.textContent='';const good=document.createElement('span');good.className='good';good.textContent=`${d.valid_count} valid`;box.append(good);if(d.invalid_count){const bad=document.createElement('span');bad.className='bad';bad.textContent=` ${d.invalid_count} ignored: ${d.invalid.join(', ')}`;box.append(bad)}return d}catch(e){toast(e.message)}}
 $('validate').onclick=validate;$('file').onchange=async e=>{const f=e.target.files[0];if(f){$('contacts').value=await f.text();validate()}};
+function showAttachmentPreviews(files){const wrap=$('attachmentPreviews');wrap.innerHTML='';for(const f of files){if(f.type.startsWith('image/')){const img=document.createElement('img');img.src=URL.createObjectURL(f);img.alt=f.name;img.style.cssText='max-width:120px;max-height:120px;margin:4px;border-radius:8px;border:1px solid var(--line)';wrap.appendChild(img)}else if(f.type.startsWith('video/')){const v=document.createElement('video');v.src=URL.createObjectURL(f);v.controls=true;v.style.cssText='max-width:180px;max-height:120px;margin:4px;border-radius:8px';wrap.appendChild(v)}else{const span=document.createElement('span');span.className='hint';span.textContent=f.name;span.style.margin='4px';wrap.appendChild(span)}}}
+function updatePreview(){const msg=$('message').value;$('messagePreview').textContent=msg?'Caption: '+msg:'No caption';const has=!!attachmentPaths.length||!!msg;$('previewBox').style.display=has?'block':'none'}
+$('attachments').onchange=async e=>{const files=[...e.target.files];attachmentPaths=[];$('attachmentInfo').textContent=files.length?'Uploading...':'Optional images, videos, or other files. Uploaded before sending.';showAttachmentPreviews(files);if(!files.length){updatePreview();return}const form=new FormData();files.forEach(f=>form.append('files',f));try{const d=await api('/api/upload',{method:'POST',body:form});attachmentPaths=d.files.map(f=>f.path);$('attachmentInfo').textContent=`${d.files.length} attachment(s) ready`}catch(err){$('attachments').value='';attachmentPaths=[];showAttachmentPreviews([]);$('attachmentInfo').textContent='Upload failed';toast(err.message)}updatePreview()};
+$('message').addEventListener('input',updatePreview);
 $('dryRun').onchange=()=>{const live=!$('dryRun').checked;$('consentBox').classList.toggle('show',live);$('start').textContent=live?'Start live send':'Start dry run';if(!live)$('consent').checked=false};
-$('start').onclick=async()=>{const live=!$('dryRun').checked;if(live&&!$('consent').checked){toast('Confirm recipient consent before a live send.');return}try{await api('/api/start',{method:'POST',body:JSON.stringify({contacts:$('contacts').value,message:$('message').value,delay:Number($('delay').value),dry_run:!live,consent_confirmed:$('consent').checked})});cleared=0;await poll()}catch(e){toast(e.message)}};
+$('start').onclick=async()=>{const live=!$('dryRun').checked;if(live&&!$('consent').checked){toast('Confirm recipient consent before a live send.');return}reportLoaded=false;$('reportTableWrap').innerHTML='';$('report').classList.remove('show');try{await api('/api/start',{method:'POST',body:JSON.stringify({contacts:$('contacts').value,message:$('message').value,delay:Number($('delay').value),dry_run:!live,consent_confirmed:$('consent').checked,attachments:attachmentPaths})});cleared=0;await poll()}catch(e){toast(e.message)}};
 for(const action of ['pause','resume','stop'])$(action).onclick=async()=>{try{await api(`/api/${action}`,{method:'POST'});await poll()}catch(e){toast(e.message)}};
 $('clear').onclick=()=>{cleared=null;$('logs').textContent='View cleared. New activity will appear here.'};
-async function poll(){try{const s=await api('/api/status');const active=s.running,paused=s.paused;$('dot').classList.toggle('live',active);$('stateText').textContent=active?(paused?'Paused':s.stopping?'Stopping':'Running'):(s.error?'Completed with error':'Ready');$('pct').textContent=`${s.progress.percent}%`;$('count').textContent=`${s.progress.current} / ${s.progress.total}`;$('bar').style.width=`${s.progress.percent}%`;$('phone').textContent=active?'Processing recipients':'No active recipient';$('start').disabled=active;$('pause').disabled=!active||paused;$('resume').disabled=!active||!paused;$('stop').disabled=!active;if(cleared===null)cleared=s.logs.length;if(s.logs.length>cleared){$('logs').textContent=s.logs.slice(cleared).join('\n')||'Waiting for a job.';$('logs').scrollTop=$('logs').scrollHeight}const has=!!s.report_available;$('report').classList.toggle('show',has);$('reportPath').textContent=has?'Report ready for download':''}catch(e){$('stateText').textContent='Disconnected'}}
-setInterval(poll,750);poll();
+function renderReport(data){const wrap=$('reportTableWrap');wrap.innerHTML='';const table=document.createElement('table');const thead=document.createElement('thead');const headRow=document.createElement('tr');for(const col of data.columns){const th=document.createElement('th');th.textContent=col;headRow.appendChild(th)}thead.appendChild(headRow);table.appendChild(thead);const tbody=document.createElement('tbody');for(const row of data.rows){const tr=document.createElement('tr');for(const col of data.columns){const td=document.createElement('td');td.textContent=row[col]||'';tr.appendChild(td)}tbody.appendChild(tr)}table.appendChild(tbody);wrap.appendChild(table)}
+async function loadReport(){try{const d=await api('/api/report/view');renderReport(d);reportLoaded=true}catch(e){$('reportTableWrap').textContent='Could not load report'}}
+async function poll(){try{const s=await api('/api/status');const active=s.running,paused=s.paused;$('dot').classList.toggle('live',active);$('stateText').textContent=active?(paused?'Paused':s.stopping?'Stopping':'Running'):(s.error?'Completed with error':'Ready');$('pct').textContent=`${s.progress.percent}%`;$('count').textContent=`${s.progress.current} / ${s.progress.total}`;$('bar').style.width=`${s.progress.percent}%`;$('phone').textContent=active?'Processing recipients':'No active recipient';$('start').disabled=active;$('pause').disabled=!active||paused;$('resume').disabled=!active||!paused;$('stop').disabled=!active;if(cleared===null)cleared=s.logs.length;if(s.logs.length>cleared){$('logs').textContent=s.logs.slice(cleared).join('\n')||'Waiting for a job.';$('logs').scrollTop=$('logs').scrollHeight}const has=!!s.report_available;$('report').classList.toggle('show',has);$('reportPath').textContent=has?'Report ready for download':'';if(has&&!reportLoaded)await loadReport()}catch(e){$('stateText').textContent='Disconnected'}}
+updatePreview();setInterval(poll,750);poll();
 </script></body></html>'''
 
 

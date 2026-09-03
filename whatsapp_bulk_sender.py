@@ -26,7 +26,8 @@ WHATSAPP_URL = "https://web.whatsapp.com"
 SESSION_FILE = BASE_DIR / "whatsapp_session.json"
 PROFILE_DIR = BASE_DIR / ".whatsapp_browser_profile"
 ARTIFACTS_DIR = BASE_DIR / "artifacts"
-REPORT_FIELDS = ["phone", "status", "reason", "timestamp"]
+ATTACHMENTS_DIR = ARTIFACTS_DIR / "attachments"
+REPORT_FIELDS = ["phone", "status", "reason", "message", "timestamp"]
 
 
 @dataclass(frozen=True)
@@ -35,19 +36,26 @@ class SendJob:
     message: str
     delay_sec: int
     dry_run: bool
+    attachments: tuple[str, ...]
 
     @classmethod
-    def from_values(cls, contacts, message, delay_sec, dry_run):
-        return cls(tuple(contacts), str(message), parse_delay(delay_sec), bool(dry_run))
+    def from_values(cls, contacts, message, delay_sec, dry_run, attachments=()):
+        return cls(
+            tuple(contacts),
+            str(message),
+            parse_delay(delay_sec),
+            bool(dry_run),
+            tuple(str(path) for path in (attachments or ())),
+        )
 
 
 def parse_delay(value) -> int:
-    """Parse and clamp delay to 5-120 seconds, defaulting invalid input to 20."""
+    """Parse and clamp delay to 1-10 seconds, defaulting invalid input to 3."""
     try:
         delay = int(value)
     except (TypeError, ValueError):
-        delay = 20
-    return max(5, min(120, delay))
+        delay = 3
+    return max(1, min(10, delay))
 
 
 def ensure_private_file(path):
@@ -110,11 +118,12 @@ def write_csv_report(rows, directory=None):
     return str(path.resolve())
 
 
-def _report_row(phone, status, reason=""):
+def _report_row(phone, status, reason="", message=""):
     return {
         "phone": phone,
         "status": status,
         "reason": reason,
+        "message": message,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -209,10 +218,11 @@ class WhatsAppBulkSender:
             raise RuntimeError("could not confirm WhatsApp login")
         self.log("WhatsApp login confirmed")
 
-    async def send_message(self, phone: str, message: str, dry_run=False):
+    async def send_message(self, phone: str, message: str, dry_run=False, attachments=()):
         phone = normalize_phone(phone)
         if phone is None:
             return False, "invalid phone number"
+        attachments = tuple(str(path) for path in (attachments or ()))
         try:
             url = f"https://web.whatsapp.com/send?{urlencode({'phone': phone})}"
             await self.page.goto(url)
@@ -230,15 +240,78 @@ class WhatsAppBulkSender:
             if not self.running:
                 return False, "stopped by user"
             if dry_run:
-                self.log(f"Dry run passed for {phone}; nothing sent")
+                if attachments:
+                    self.log(
+                        f"Dry run passed for {phone}; would attach "
+                        f"{len(attachments)} file(s) but nothing sent"
+                    )
+                else:
+                    self.log(f"Dry run passed for {phone}; nothing sent")
                 return True, "dry run - not sent"
 
             await asyncio.sleep(random.uniform(0.5, 1.5))
             await self._wait_if_paused()
             if not self.running:
                 return False, "stopped by user"
-            await message_box.fill(message)
-            await asyncio.sleep(random.uniform(0.5, 1.0))
+
+            if attachments:
+                attach_button = await self._first_visible(['button[aria-label="Attach"]'], timeout=5000)
+                if attach_button is None:
+                    await self._save_failure_screenshot(phone)
+                    return False, "attach button not found"
+                await attach_button.click()
+                await asyncio.sleep(random.uniform(0.5, 1.0))
+
+                media_extensions = {
+                    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic",
+                    ".mp4", ".mov", ".3gp", ".m4v", ".avi", ".mkv",
+                }
+                non_media_files = [
+                    path for path in attachments if Path(path).suffix.lower() not in media_extensions
+                ]
+                if non_media_files:
+                    document_option = await self._first_visible(
+                        ['button[aria-label="Document"]'], timeout=5000
+                    )
+                    if document_option is None:
+                        await self._save_failure_screenshot(phone)
+                        return False, "document option not found"
+                    async with self.page.expect_file_chooser() as chooser_info:
+                        await document_option.click()
+                    file_chooser = await chooser_info.value
+                else:
+                    media_option = await self._first_visible(
+                        ['button[aria-label="Photos & videos"]'], timeout=5000
+                    )
+                    if media_option is None:
+                        await self._save_failure_screenshot(phone)
+                        return False, "photos & videos option not found"
+                    async with self.page.expect_file_chooser() as chooser_info:
+                        await media_option.click()
+                    file_chooser = await chooser_info.value
+
+                await file_chooser.set_files(list(attachments))
+                self.log(f"Attached {len(attachments)} file(s) for {phone}")
+                await asyncio.sleep(random.uniform(2.5, 4.0))
+                await self._wait_if_paused()
+                if not self.running:
+                    return False, "stopped by user"
+                if message.strip():
+                    caption_box = await self._first_visible([
+                        'footer div[contenteditable="true"][role="textbox"]',
+                        'div[contenteditable="true"][data-tab="10"]',
+                        'div[contenteditable="true"][aria-placeholder]',
+                        'footer div[contenteditable="true"]',
+                    ], timeout=5000)
+                    if caption_box is None:
+                        await self._save_failure_screenshot(phone)
+                        return False, "caption box not found after attachment"
+                    await caption_box.fill(message)
+                    await asyncio.sleep(random.uniform(0.5, 1.0))
+            else:
+                await message_box.fill(message)
+                await asyncio.sleep(random.uniform(0.5, 1.0))
+
             await self._wait_if_paused()
             if not self.running:
                 return False, "stopped by user"
@@ -247,16 +320,17 @@ class WhatsAppBulkSender:
                 'button[aria-label="傳送"]',
                 'button[data-tab="11"]',
                 'span[data-icon="send"]',
-            ], timeout=5000)
+            ], timeout=15000)
             if send_button is None:
                 await self._save_failure_screenshot(phone)
                 return False, "send button not found"
             await self._wait_if_paused()
             if not self.running:
                 return False, "stopped by user"
-            await send_button.click()
+            await send_button.click(force=True)
             await asyncio.sleep(2)
-            self.log(f"Sent to {phone}")
+            attachment_note = f" with {len(attachments)} attachment(s)" if attachments else ""
+            self.log(f"Sent to {phone}{attachment_note}")
             return True, ""
         except Exception as exc:
             self.log(f"Failed for {phone}: {exc}")
@@ -275,7 +349,8 @@ class WhatsAppBulkSender:
             if async_playwright is None:
                 raise RuntimeError("Playwright is not installed")
             mode = "dry run" if job.dry_run else "live send"
-            self.log(f"Starting {mode} for {len(job.contacts)} contact(s)")
+            attachment_note = f" and {len(job.attachments)} attachment(s)" if job.attachments else ""
+            self.log(f"Starting {mode} for {len(job.contacts)} contact(s){attachment_note}")
             async with async_playwright() as playwright:
                 options = {
                     "headless": False,
@@ -304,9 +379,11 @@ class WhatsAppBulkSender:
                     if not self.running:
                         break
                     state.update_progress(index - 1, len(job.contacts), phone)
-                    ok, reason = await self.send_message(phone, job.message, job.dry_run)
+                    ok, reason = await self.send_message(
+                        phone, job.message, job.dry_run, job.attachments
+                    )
                     status = "dry-run" if ok and job.dry_run else ("success" if ok else "failed")
-                    report_rows.append(_report_row(phone, status, reason))
+                    report_rows.append(_report_row(phone, status, reason, job.message))
                     processed.add(phone)
                     state.update_progress(index, len(job.contacts), phone)
                     if index < len(job.contacts) and self.running:
@@ -324,7 +401,7 @@ class WhatsAppBulkSender:
             for phone in job.contacts:
                 if phone not in processed:
                     reason = fatal_error or ("stopped by user" if not self.running else "not processed")
-                    report_rows.append(_report_row(phone, "failed", reason))
+                    report_rows.append(_report_row(phone, "failed", reason, job.message))
             report_path = ""
             try:
                 report_path = write_csv_report(report_rows)

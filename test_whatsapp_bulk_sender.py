@@ -42,17 +42,17 @@ class JobAndSessionSafetyTests(unittest.TestCase):
         self.assertIn(".whatsapp_browser_profile/", gitignore)
 
     def test_parse_delay_uses_safe_bounds_and_default(self):
-        self.assertEqual(parse_delay("2"), 5)
-        self.assertEqual(parse_delay("45"), 45)
-        self.assertEqual(parse_delay("999"), 120)
-        self.assertEqual(parse_delay("not a number"), 20)
+        self.assertEqual(parse_delay("0"), 1)
+        self.assertEqual(parse_delay("4"), 4)
+        self.assertEqual(parse_delay("45"), 10)
+        self.assertEqual(parse_delay("not a number"), 3)
 
     def test_send_job_copies_mutable_contacts(self):
         contacts = ["85291234567"]
         job = SendJob.from_values(contacts, "hello", "bad delay", True)
         contacts.append("447700900123")
         self.assertEqual(job.contacts, ("85291234567",))
-        self.assertEqual(job.delay_sec, 20)
+        self.assertEqual(job.delay_sec, 3)
         self.assertTrue(job.dry_run)
 
     def test_ensure_private_file_sets_owner_only_permissions(self):
@@ -70,13 +70,14 @@ class ReportTests(unittest.TestCase):
             "phone": "85291234567",
             "status": "success",
             "reason": "",
+            "message": "hello",
             "timestamp": "2026-08-05T12:00:00+00:00",
         }]
         with tempfile.TemporaryDirectory() as directory:
             path = write_csv_report(rows, directory=directory)
             with Path(path).open(newline="", encoding="utf-8-sig") as handle:
                 reader = csv.DictReader(handle)
-                self.assertEqual(reader.fieldnames, ["phone", "status", "reason", "timestamp"])
+                self.assertEqual(reader.fieldnames, ["phone", "status", "reason", "message", "timestamp"])
                 self.assertEqual(list(reader), rows)
             if os.name == "posix":
                 self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
