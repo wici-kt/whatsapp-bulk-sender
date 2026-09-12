@@ -1,16 +1,20 @@
 # WhatsApp Bulk Sender
 
-A local browser control panel for sending individual, non-forwarded messages through WhatsApp Web using Python, FastAPI, and Playwright.
+Local control panels for sending individual, non-forwarded messages through WhatsApp Web using Python and Playwright. Two front ends share the same sending core:
+
+- **Qt desktop app** (`qt-app/`) - PySide6 + QML, no HTML/CSS/JS, macOS and Windows
+- **Browser UI** (`whatsapp_bulk_sender_web.py`) - FastAPI page at `http://127.0.0.1:8765`
 
 > [!WARNING]
 > This is unofficial browser automation. WhatsApp may restrict or ban accounts that use it. Only contact recipients who explicitly opted in, keep volume low, and follow WhatsApp's Terms plus applicable privacy and anti-spam laws. Use the official WhatsApp Business Platform for production messaging.
 
 ## How it works
 
-- The control panel runs locally at `http://127.0.0.1:8765`.
-- FastAPI receives commands and tracks one active job at a time.
+- `whatsapp_bulk_sender.py` contains the shared Playwright automation, CSV report writer and validation logic.
+- The Qt desktop app drives that core directly through a background worker thread.
+- The browser UI runs a local FastAPI server at `http://127.0.0.1:8765` that tracks one active job at a time.
 - Playwright opens a separate, visible Chromium window for WhatsApp Web login and sending.
-- The frontend never sends messages itself.
+- Neither front end sends messages itself; it only controls the Chromium window.
 
 ## Features
 
@@ -21,7 +25,7 @@ A local browser control panel for sending individual, non-forwarded messages thr
 - Send images, videos, or other file attachments for live sends
 - Preview selected media and the caption before starting a job
 - Dry-run mode enabled by default
-- Explicit recipient-consent confirmation before live sending
+- Explicit recipient-consent confirmation before live sending (browser UI; the Qt app sends live directly)
 - Start, pause, resume, and stop controls
 - Live progress and logs via local status polling
 - CSV report displayed in the page, including the message/caption column
@@ -29,6 +33,8 @@ A local browser control panel for sending individual, non-forwarded messages thr
 - Reusable login state saved in `whatsapp_session.json` and a private persistent Chromium profile
 - Failure screenshots and reports saved under `artifacts/`
 - Light and dark appearance based on the operating-system preference
+- Native desktop app (PySide6 + QML) with the same features and no browser UI
+- In-app CSV report viewer with the message/caption column, plus CSV export
 
 ## 快速開始（macOS）
 
@@ -83,6 +89,21 @@ cd /Users/wici/Documents/GitHub/whatsapp-bulk-sender
 7. 完成後頁面會直接顯示 CSV 報告，也可下載；報告及失敗 screenshots 位於 `artifacts/`。
 
 正式發送前，請先關閉 Dry run、確認所有收件人已授權接收訊息，並勾選明確同意選項。建議先只用自己的號碼測試。
+
+### Qt 桌面版（PySide6）
+
+除了瀏覽器介面，專案亦提供一個 Qt 桌面版，功能相同但不需要瀏覽器控制台：
+
+```bash
+cd /Users/wici/Documents/GitHub/whatsapp-bulk-sender
+source .venv/bin/activate
+python -m pip install -r qt-app/requirements.txt
+
+cd qt-app
+python -m app.main
+```
+
+Qt 版介面包含 recipients、message/caption、附件預覽（圖片及影片縮圖）、1–10 秒延遲、Dry run、Pause/Resume/Stop、即時進度與 logs，以及內嵌的 CSV 報告表格（含 message 欄）和 CSV 匯出。影片縮圖需要系統安裝 `ffmpeg`；沒有 `ffmpeg` 時影片會顯示為檔案圖示。詳情見 `qt-app/README.md`。
 
 ## WhatsApp 登入保存
 
@@ -200,6 +221,19 @@ python -m playwright install chromium
 
 See `pyinstaller/README.md` for platform-specific build notes and the remaining limitation.
 
+## Run the Qt desktop app
+
+`qt-app/` contains the PySide6 + QML desktop client for the same sending core. It has no HTML/CSS/JS UI: the control panel, attachment previews and CSV report viewer are all inside the Qt window, and WhatsApp Web still opens in its own Chromium window.
+
+```bash
+cd qt-app
+python -m app.main
+```
+
+Run it from the `qt-app` directory (or set `PYTHONPATH` to the repository root and `qt-app`). Video thumbnails need `ffmpeg` on `PATH`; images preview without it. Force a theme with `WHATSAPP_SENDER_THEME=dark` or `light`.
+
+See `qt-app/README.md` for usage, the offscreen UI preview tool and the test command.
+
 ## Safe first test
 
 1. Paste only your own WhatsApp number, including country code.
@@ -250,6 +284,13 @@ Normally, you scan the QR code only on the first run. Later runs reuse the same 
 ```bash
 python3 -m py_compile whatsapp_bulk_sender.py whatsapp_bulk_sender_web.py test_whatsapp_bulk_sender.py test_whatsapp_bulk_sender_web.py
 .venv/bin/python -m unittest discover -v
+```
+
+Qt desktop app tests (controller, services, bridge, QML layout):
+
+```bash
+cd qt-app
+../.venv/bin/python -m unittest discover -s tests -v
 ```
 
 ## Limitations

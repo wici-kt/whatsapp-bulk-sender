@@ -16,6 +16,10 @@ contacts*.txt
 *.csv
 artifacts/
 
+# PyInstaller build output (rebuild with pyinstaller/build.sh or build.bat)
+dist/
+build/
+
 # OS/editor
 .DS_Store
 ._*

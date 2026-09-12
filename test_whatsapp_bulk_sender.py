@@ -7,6 +7,7 @@ from pathlib import Path
 from whatsapp_bulk_sender import (
     PROFILE_DIR,
     SendJob,
+    WhatsAppBulkSender,
     ensure_private_file,
     normalize_phone,
     parse_delay,
@@ -81,6 +82,23 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(list(reader), rows)
             if os.name == "posix":
                 self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+
+
+class AttachmentWaitBudgetTests(unittest.TestCase):
+    def test_attachment_waits_are_bounded(self):
+        sender = WhatsAppBulkSender()
+        self.assertEqual(sender._upload_settle_seconds([]), 3)
+        self.assertEqual(sender._post_send_seconds([]), 4)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "large.mp4"
+            path.write_bytes(b"x" * (10 * 1024 * 1024))
+            settle = sender._upload_settle_seconds([str(path)])
+            post_send = sender._post_send_seconds([str(path)])
+            self.assertGreaterEqual(settle, 3)
+            self.assertLessEqual(settle, 15)
+            self.assertGreaterEqual(post_send, 4)
+            self.assertLessEqual(post_send, 30)
 
 
 if __name__ == "__main__":

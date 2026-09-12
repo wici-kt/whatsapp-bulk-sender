@@ -28,6 +28,12 @@ PROFILE_DIR = BASE_DIR / ".whatsapp_browser_profile"
 ARTIFACTS_DIR = BASE_DIR / "artifacts"
 ATTACHMENTS_DIR = ARTIFACTS_DIR / "attachments"
 REPORT_FIELDS = ["phone", "status", "reason", "message", "timestamp"]
+SEND_BUTTON_SELECTORS = [
+    'button[aria-label="Send"]',
+    'button[aria-label="傳送"]',
+    'button[data-tab="11"]',
+    'span[data-icon="send"]',
+]
 
 
 @dataclass(frozen=True)
@@ -185,6 +191,76 @@ class WhatsAppBulkSender:
             await asyncio.sleep(0.5)
         return None
 
+    async def _first_enabled(self, selectors, timeout=30000):
+        deadline = asyncio.get_running_loop().time() + timeout / 1000
+        while self.running and asyncio.get_running_loop().time() < deadline:
+            for selector in selectors:
+                try:
+                    locator = self.page.locator(selector).last
+                    if await locator.is_visible() and await locator.is_enabled():
+                        return locator
+                except Exception:
+                    pass
+            await asyncio.sleep(0.5)
+        return None
+
+    async def _wait_for_sent(self, timeout=180000):
+        sent_selectors = [
+            '[data-icon="msg-dblcheck"]',
+            '[data-testid="msg-dblcheck"]',
+        ]
+        pending_selectors = [
+            '[data-icon="msg-time"]',
+            '[data-icon="msg-clock"]',
+            '[data-testid="msg-time"]',
+        ]
+        deadline = asyncio.get_running_loop().time() + timeout / 1000
+        clock_was_seen = False
+        while self.running and asyncio.get_running_loop().time() < deadline:
+            for selector in sent_selectors:
+                try:
+                    locator = self.page.locator(selector).last
+                    if await locator.is_visible():
+                        return True
+                except Exception:
+                    pass
+            pending_visible = False
+            for selector in pending_selectors:
+                try:
+                    locator = self.page.locator(selector).last
+                    if await locator.is_visible():
+                        pending_visible = True
+                        break
+                except Exception:
+                    pass
+            if pending_visible:
+                clock_was_seen = True
+            elif clock_was_seen:
+                return True
+            await asyncio.sleep(0.5)
+        return False
+
+    @staticmethod
+    def _total_attachment_bytes(attachments):
+        total = 0
+        for raw_path in attachments:
+            path = Path(raw_path)
+            try:
+                total += path.stat().st_size
+            except OSError:
+                continue
+        return total
+
+    @staticmethod
+    def _upload_settle_seconds(attachments):
+        total_mb = WhatsAppBulkSender._total_attachment_bytes(attachments) / (1024 * 1024)
+        return max(3, min(15, int(total_mb * 2)))
+
+    @staticmethod
+    def _post_send_seconds(attachments):
+        total_mb = WhatsAppBulkSender._total_attachment_bytes(attachments) / (1024 * 1024)
+        return max(4, min(30, int(total_mb * 4)))
+
     async def _save_failure_screenshot(self, phone: str):
         ensure_private_directory(ARTIFACTS_DIR)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -292,7 +368,15 @@ class WhatsAppBulkSender:
 
                 await file_chooser.set_files(list(attachments))
                 self.log(f"Attached {len(attachments)} file(s) for {phone}")
-                await asyncio.sleep(random.uniform(2.5, 4.0))
+                upload_send_button = await self._first_enabled(
+                    SEND_BUTTON_SELECTORS, timeout=180000
+                )
+                if upload_send_button is None:
+                    await self._save_failure_screenshot(phone)
+                    return False, "attachment upload did not finish"
+                upload_settle = self._upload_settle_seconds(attachments)
+                self.log(f"Waiting {upload_settle} seconds for attachment preview to settle")
+                await self._interruptible_delay(upload_settle)
                 await self._wait_if_paused()
                 if not self.running:
                     return False, "stopped by user"
@@ -315,12 +399,7 @@ class WhatsAppBulkSender:
             await self._wait_if_paused()
             if not self.running:
                 return False, "stopped by user"
-            send_button = await self._first_visible([
-                'button[aria-label="Send"]',
-                'button[aria-label="傳送"]',
-                'button[data-tab="11"]',
-                'span[data-icon="send"]',
-            ], timeout=15000)
+            send_button = await self._first_enabled(SEND_BUTTON_SELECTORS, timeout=15000)
             if send_button is None:
                 await self._save_failure_screenshot(phone)
                 return False, "send button not found"
@@ -328,7 +407,9 @@ class WhatsAppBulkSender:
             if not self.running:
                 return False, "stopped by user"
             await send_button.click(force=True)
-            await asyncio.sleep(2)
+            post_send_wait = self._post_send_seconds(attachments)
+            self.log(f"Waiting {post_send_wait} seconds after send before closing browser")
+            await self._interruptible_delay(post_send_wait)
             attachment_note = f" with {len(attachments)} attachment(s)" if attachments else ""
             self.log(f"Sent to {phone}{attachment_note}")
             return True, ""
