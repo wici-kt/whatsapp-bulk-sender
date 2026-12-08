@@ -11,8 +11,8 @@ sys.path.insert(0, str(QT_APP_ROOT))
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QObject, QUrl
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import QCoreApplication, QMetaObject, QObject, QUrl
+from PySide6.QtGui import QGuiApplication, QImage
 from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent, QQmlEngine
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtQuickControls2 import QQuickStyle
@@ -53,23 +53,27 @@ class BridgeQmlTests(unittest.TestCase):
         engine.rootContext().setContextProperty("bridge", bridge)
 
         with tempfile.TemporaryDirectory() as directory:
-            photo = Path(directory) / "photo.png"
-            photo.write_bytes(b"not a real png")
+            photo = Path(directory) / "圖片 #1%20.png"
+            image = QImage(2, 2, QImage.Format_RGB32)
+            image.fill(0)
+            self.assertTrue(image.save(str(photo)))
+            engine.rootContext().setContextProperty("photoPath", str(photo))
             component = QQmlComponent(engine)
             component.setData(
-                (
-                    'import QtQml\nQtObject {\n'
-                    '    property string name: bridge.file_name("%s")\n'
-                    '    property string preview: bridge.preview_path("%s")\n'
-                    '}\n' % (photo, photo)
-                ).encode("utf-8"),
+                b'import QtQuick\nImage {\n'
+                b'    property string name: bridge.file_name(photoPath)\n'
+                b'    property string preview: bridge.preview_path(photoPath)\n'
+                b'    source: bridge.file_url(preview)\n'
+                b'}\n',
                 QUrl(),
             )
             created = component.create()
             self.assertIsNotNone(created, [error.toString() for error in component.errors()])
             self.assertIsInstance(created, QObject)
-            self.assertEqual(created.property("name"), "photo.png")
+            self.assertEqual(created.property("name"), photo.name)
             self.assertEqual(created.property("preview"), str(photo))
+            self.assertEqual(created.property("source"), QUrl.fromLocalFile(str(photo)))
+            self.assertEqual(created.property("sourceSize"), image.size())
 
 
 class MainQmlLayoutTests(unittest.TestCase):
@@ -79,9 +83,9 @@ class MainQmlLayoutTests(unittest.TestCase):
 
         engine = QQmlApplicationEngine()
         engine.addImportPath(str(QML_DIR))
-        worker = SendWorker()
-        model = ReportTableModel()
-        bridge = QtBridge(report_model=model)
+        worker = SendWorker(parent=engine)
+        model = ReportTableModel(parent=engine)
+        bridge = QtBridge(report_model=model, parent=engine)
         engine.rootContext().setContextProperty("worker", worker)
         engine.rootContext().setContextProperty("bridge", bridge)
         engine.rootContext().setContextProperty("reportModel", model)
@@ -105,6 +109,34 @@ class MainQmlLayoutTests(unittest.TestCase):
 
     def test_main_qml_loads(self):
         self.load_window()
+
+    def test_file_dialogs_round_trip_local_file_urls(self):
+        engine, window = self.load_window()
+        context = engine.contextForObject(window)
+
+        def accept_file(dialog_id, path):
+            dialog = context.objectForName(dialog_id)
+            self.assertTrue(dialog.setProperty("selectedFile", QUrl.fromLocalFile(str(path))))
+            self.assertTrue(QMetaObject.invokeMethod(dialog, "accepted"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / "名單 #1%20"
+            folder.mkdir()
+            contacts = folder / "contacts.txt"
+            contacts.write_text("+852 9123 4567", encoding="utf-8")
+            accept_file("contactsFileDialog", contacts)
+            self.assertEqual(context.objectForName("contactsArea").property("text"), "+852 9123 4567")
+
+            accept_file("attachmentsFileDialog", contacts)
+            paths = window.property("attachmentPaths").toVariant()
+            self.assertEqual([Path(path) for path in paths], [contacts])
+
+            report = folder / "report.csv"
+            report.write_bytes(b"phone,status\n")
+            window.setProperty("lastReportPath", str(report))
+            destination = folder / "export #2.csv"
+            accept_file("exportDialog", destination)
+            self.assertEqual(destination.read_bytes(), report.read_bytes())
 
     def test_labels_sit_above_their_input_boxes(self):
         engine, window = self.load_window()

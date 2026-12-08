@@ -161,8 +161,7 @@ ApplicationWindow {
     }
 
     function importContacts(url) {
-        var localPath = url.toString().replace("file://", "")
-        contactsArea.text = bridge.read_text_file(localPath)
+        contactsArea.text = bridge.read_text_file(bridge.local_path(url))
         validateContacts()
     }
 
@@ -267,7 +266,7 @@ ApplicationWindow {
         fileMode: FileDialog.OpenFiles
         onAccepted: {
             attachmentPaths = selectedFiles.map(function(url) {
-                return url.toString().replace("file://", "")
+                return bridge.local_path(url)
             })
             root.refreshAttachmentPreview()
         }
@@ -280,7 +279,7 @@ ApplicationWindow {
         defaultSuffix: "csv"
         nameFilters: ["CSV files (*.csv)"]
         onAccepted: {
-            var target = selectedFile.toString().replace("file://", "")
+            var target = bridge.local_path(selectedFile)
             bridge.export_csv(root.lastReportPath, target)
             root.toast(qsTr("Exported to ") + target)
         }
@@ -503,7 +502,7 @@ ApplicationWindow {
                                     anchors.fill: parent
                                     anchors.margins: 2
                                     visible: model.preview.length > 0
-                                    source: model.preview ? "file://" + model.preview : ""
+                                    source: model.preview ? bridge.file_url(model.preview) : ""
                                     fillMode: Image.PreserveAspectFit
                                     asynchronous: true
                                 }

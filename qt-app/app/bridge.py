@@ -55,6 +55,14 @@ class QtBridge(QObject):
         super().__init__(parent)
         self.report_model = report_model
 
+    @Slot(QUrl, result=str)
+    def local_path(self, url):
+        return url.toLocalFile()
+
+    @Slot(str, result=QUrl)
+    def file_url(self, path):
+        return QUrl.fromLocalFile(path)
+
     @Slot(str, result=str)
     def read_text_file(self, path):
         try:

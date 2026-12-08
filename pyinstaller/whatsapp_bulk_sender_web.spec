@@ -46,7 +46,7 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=[os.path.join(SPECPATH, "windowed_stdio.py")],
     excludes=[],
     noarchive=False,
 )

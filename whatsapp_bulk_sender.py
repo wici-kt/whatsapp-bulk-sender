@@ -11,6 +11,7 @@ import csv
 import os
 import random
 import re
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +22,22 @@ try:
 except ImportError:
     async_playwright = None
 
-BASE_DIR = Path(__file__).resolve().parent
+
+def _data_directory() -> Path:
+    if not getattr(sys, "frozen", False):
+        return Path(__file__).resolve().parent
+    if sys.platform == "darwin":
+        parent = Path.home() / "Library" / "Application Support"
+    elif sys.platform == "win32":
+        parent = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    else:
+        parent = Path(os.environ.get("XDG_DATA_HOME") or "")
+        if not parent.is_absolute():
+            parent = Path.home() / ".local" / "share"
+    return parent / "WhatsAppSender"
+
+
+BASE_DIR = _data_directory()
 WHATSAPP_URL = "https://web.whatsapp.com"
 SESSION_FILE = BASE_DIR / "whatsapp_session.json"
 PROFILE_DIR = BASE_DIR / ".whatsapp_browser_profile"

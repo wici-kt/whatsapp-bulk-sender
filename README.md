@@ -5,6 +5,8 @@ Local control panels for sending individual, non-forwarded messages through What
 - **Qt desktop app** (`qt-app/`) - PySide6 + QML, no HTML/CSS/JS, macOS and Windows
 - **Browser UI** (`whatsapp_bulk_sender_web.py`) - FastAPI page at `http://127.0.0.1:8765`
 
+To launch the packaged Qt app, unzip the desktop archive and double-click **WhatsApp Sender.app** on macOS or **WhatsAppSenderDesktop.exe** inside the extracted Windows folder. The desktop package includes Python, Qt and Chromium. See the [desktop build instructions](qt-app/README.md#packaged-desktop-app).
+
 > [!WARNING]
 > This is unofficial browser automation. WhatsApp may restrict or ban accounts that use it. Only contact recipients who explicitly opted in, keep volume low, and follow WhatsApp's Terms plus applicable privacy and anti-spam laws. Use the official WhatsApp Business Platform for production messaging.
 
@@ -197,7 +199,16 @@ If it does not open, visit that address manually. Keep the terminal window runni
 
 ## Install and run a packaged desktop app (PyInstaller)
 
-To create a double-clickable local app instead of running Python directly, use the packaging files in `pyinstaller/`.
+For a prebuilt web control panel, open **Actions → Package web control panel**, select a successful run, and download the macOS Apple silicon or Windows x64 archive under **Artifacts**. Extract the whole archive to a writable folder and keep `_internal` beside the executable.
+
+Before the first send, run these commands from the extracted `WhatsAppSender` folder in a Python environment on the target machine. The version in the archive selects the Chromium build expected by its Playwright driver.
+
+```bash
+python -m pip install -r browser-requirements.txt
+python -m playwright install chromium
+```
+
+To build the web control panel locally, use the packaging files in `pyinstaller/`.
 
 macOS or Linux:
 

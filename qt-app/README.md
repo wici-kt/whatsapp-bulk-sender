@@ -4,6 +4,21 @@ PySide6 + QML desktop client for the same sending core as the FastAPI version.
 WhatsApp Web still runs in Playwright; the Qt window is the control panel and the
 CSV report viewer. No HTML/CSS/JS UI is used.
 
+## Packaged desktop app
+
+On macOS with Apple silicon, unzip `WhatsAppSenderDesktop-macOS-arm64.zip` and open **WhatsApp Sender.app**. You can move the app to Applications. On Windows x64, extract the entire desktop ZIP and open **WhatsAppSenderDesktop.exe** inside the extracted folder. Keep the executable and its `_internal` directory together.
+
+Python, Qt and the matching Chromium browser come with the app. At the first WhatsApp login, scan the QR code in Chromium. The packaged app stores its browser profile and reports under `~/Library/Application Support/WhatsAppSender/` on macOS and `%LOCALAPPDATA%\WhatsAppSender\` on Windows. Source runs keep their own profile in the checkout.
+
+To build on either platform, run these commands from the repository root in a Python 3.12 virtual environment.
+
+```sh
+python -m pip install -r requirements.txt -r qt-app/requirements.txt pyinstaller
+python pyinstaller/build_desktop.py
+```
+
+The builder downloads Chromium and writes the app to `dist/`. The **Package Qt desktop app** GitHub Actions workflow builds both platforms and uploads each ZIP after the extracted app opens its main window offscreen and loads a test page in the bundled browser.
+
 ## Layout
 
 - `app/main.py` - Qt entry point, sets the Material style and loads the QML UI

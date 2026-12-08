@@ -1,0 +1,67 @@
+name: Package Qt desktop app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            archive: WhatsAppSenderDesktop-macOS-arm64.zip
+          - runner: windows-2022
+            archive: WhatsAppSenderDesktop-Windows-x64.zip
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install build dependencies
+        run: python -m pip install -r requirements.txt -r qt-app/requirements.txt pyinstaller
+      - name: Build desktop app with Chromium
+        run: python pyinstaller/build_desktop.py
+      - name: Archive and extract macOS app
+        if: runner.os == 'macOS'
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent "dist/WhatsApp Sender.app" "${{ matrix.archive }}"
+          ditto -x -k "${{ matrix.archive }}" "$RUNNER_TEMP"
+      - name: Archive and extract Windows app
+        if: runner.os == 'Windows'
+        run: |
+          tar -acf "${{ matrix.archive }}" -C dist WhatsAppSenderDesktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          tar -xf "${{ matrix.archive }}" -C "$env:RUNNER_TEMP"
+      - name: Start extracted app and bundled browser
+        shell: python
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+        run: |
+          import os
+          import plistlib
+          import subprocess
+          from pathlib import Path
+
+          extracted = Path(os.environ["RUNNER_TEMP"])
+          if os.name == "nt":
+              executable = extracted / "WhatsAppSenderDesktop" / "WhatsAppSenderDesktop.exe"
+          else:
+              contents = extracted / "WhatsApp Sender.app" / "Contents"
+              with (contents / "Info.plist").open("rb") as plist:
+                  executable = contents / "MacOS" / plistlib.load(plist)["CFBundleExecutable"]
+          subprocess.run([executable, "--smoke-test"], cwd=extracted, check=True, timeout=120)
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ matrix.archive }}
+          archive: false
+          if-no-files-found: error

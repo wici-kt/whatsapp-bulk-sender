@@ -1,8 +1,11 @@
 import csv
 import os
+import runpy
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from whatsapp_bulk_sender import (
     PROFILE_DIR,
@@ -56,6 +59,7 @@ class JobAndSessionSafetyTests(unittest.TestCase):
         self.assertEqual(job.delay_sec, 3)
         self.assertTrue(job.dry_run)
 
+    @unittest.skipUnless(os.name == "posix", "owner-only mode bits require POSIX")
     def test_ensure_private_file_sets_owner_only_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "session.json"
@@ -63,6 +67,34 @@ class JobAndSessionSafetyTests(unittest.TestCase):
             os.chmod(path, 0o644)
             ensure_private_file(path)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+
+class DataDirectoryTests(unittest.TestCase):
+    def test_source_profile_stays_in_project(self):
+        self.assertEqual(PROFILE_DIR.parent, Path(__file__).resolve().parent)
+
+    def test_bundles_use_persistent_user_directories(self):
+        module = Path(__file__).with_name("whatsapp_bulk_sender.py")
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            local_app_data = home / "LocalData"
+            expected_parents = {
+                "darwin": home / "Library" / "Application Support",
+                "win32": local_app_data,
+                "linux": home / ".local" / "share",
+            }
+            env = {"LOCALAPPDATA": str(local_app_data), "XDG_DATA_HOME": ""}
+            for platform, parent in expected_parents.items():
+                with self.subTest(platform=platform), patch.multiple(sys, frozen=True, platform=platform, create=True):
+                    with patch.dict(os.environ, env), patch.object(Path, "home", return_value=home):
+                        sender = runpy.run_path(str(module))
+                    data_dir = parent / "WhatsAppSender"
+                    self.assertEqual(sender["PROFILE_DIR"], data_dir / ".whatsapp_browser_profile")
+                    self.assertEqual(sender["SESSION_FILE"], data_dir / "whatsapp_session.json")
+                    self.assertEqual(sender["ATTACHMENTS_DIR"], data_dir / "artifacts" / "attachments")
+                    report = Path(sender["write_csv_report"]([]))
+                    self.assertEqual(report.parent, (data_dir / "artifacts").resolve())
+                    self.assertTrue(report.is_file())
 
 
 class ReportTests(unittest.TestCase):
